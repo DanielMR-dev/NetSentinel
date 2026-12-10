@@ -82,7 +82,7 @@ NetSentinel/
 │   ├── history.rs               # Scan history index (JSON persistence, capped at 100 entries)
 │   ├── history_adapter.rs       # Adapts ScanStore paginated device data for History view
 │   ├── scan_plan.rs             # ScanMode, ScanRisk, ScanEstimate, RetryPolicy & channel/concurrency caps
-│   ├── scan_store.rs            # SQLite-backed ScanStore (sessions, devices, ports, paginated findings)
+│   ├── scan_store.rs            # SQLite-backed ScanStore (v3: sessions, devices, ports, findings, triage)
 │   ├── baseline.rs              # Baseline snapshots + diff computation (SQLite-backed)
 │   ├── ipc.rs                   # gRPC IPC server (tonic, Unix Domain Socket)
 │   │
@@ -106,7 +106,7 @@ NetSentinel/
 │   │   │   ├── stage_enrich.rs  # Stage 4: Service detection, banners, TLS, web audit, active checks
 │   │   │   ├── stage_finding.rs # Stage 5: CVE/Web/Active/TLS/Compliance findings + EPSS enrichment
 │   │   │   └── stage_persist.rs # Stage 6: SharedScanState + ScanStore persistence + UI dispatch
-│   │   ├── scan_store.rs        # CRUD/paginated query commands over ScanStore
+│   │   ├── scan_store.rs        # CRUD, paginated query & triage commands over ScanStore
 │   │   ├── scheduler.rs         # Scan scheduler scaffolding (ScanSchedule, SchedulerRuntime placeholder)
 │   │   ├── topology.rs          # build_current_topology (from cached devices, gateway & ARP cache)
 │   │   ├── device.rs            # get_device_info (system info)
@@ -298,6 +298,8 @@ PortState        — Open | Closed | Filtered
 Port             — { number: u16, protocol, service, state }
 FindingCategory  — Cve | Web | ActiveCheck | Tls | Compliance | Traffic | Exposure
 FindingSeverity  — Critical | High | Medium | Low | Info
+FindingStatus    — New | AcceptedRisk | FalsePositive | Fixed | NeedsReview
+TriageSnapshot   — { finding_statuses, known_devices, host_notes }
 Finding          — { id, scan_id, source, severity, confidence, title, description,
                      ip, port, service, evidence, cve, timestamp, category,
                      cvss_score, epss_probability, remediation }
@@ -338,7 +340,7 @@ ScanConfig      — { default_cidr, timeout_ms, max_concurrent_hosts, max_concur
                     scan_ports_enabled, selected_ports, discovery_methods, retry_count,
                     timing_template, web_audit_profile, run_active_checks, scan_mode }
 UiPreferences   — { refresh_rate_ms, auto_refresh, show_advanced_options, confirm_before_scan }
-ScanMode        — DiscoveryOnly | PortScanOnly (unsupported) | FullAudit | RescanSelected (unsupported)
+ScanMode        — DiscoveryOnly | PortScanOnly | FullAudit | RescanSelected
 ```
 
 ### 5.5 Persistence Types (`history.rs`, `scan_store.rs`, `baseline.rs`)
@@ -360,7 +362,7 @@ BaselineDiff     — { baseline_id, baseline_name, new_hosts, removed_hosts,
 | Settings profiles | JSON | `{config_dir}/profiles.json` | `settings.rs` |
 | Current settings | JSON | `{config_dir}/current_settings.json` | `settings.rs` |
 | Scan history index | JSON (capped at 100) | `{config_dir}/scan_history.json` | `history.rs` |
-| Scan results & findings | SQLite (`ScanStore`) | `{config_dir}/scan_results.db` | `scan_store.rs` |
+| Scan results, findings & triage | SQLite (`ScanStore`) | `{config_dir}/scan_results.db` | `scan_store.rs` |
 | Baselines | SQLite | `{config_dir}/baselines.db` | `baseline.rs` |
 | CVE database | SQLite (extracted from `assets/cve-database.db`) | `{local_data_dir}/com.netsentinel.app/cve-database.db` | `network/cve.rs` |
 | Captured flows & alerts | SQLite | `{local_data_dir}/com.netsentinel.app/netsentinel-traffic.db` | `network/capture.rs` |
@@ -476,7 +478,6 @@ Style functions: `card_style`, `header_style`, `app_background`, `primary_button
 
 - `commands/scheduler.rs`: `SchedulerRuntime` is a no-op placeholder not yet wired to persistent storage, scan execution, or UI.
 - `reporting/advanced.rs`: `ReportGenerator` is scaffolding; JSON/CSV advanced report paths return `ScanError::Internal`, and `ComplianceFramework` / `ReportConfig` are not yet exposed in the UI.
-- `ui/mod.rs` session-only state: `finding_statuses`, `known_devices`, and `host_notes` are stored in memory only and are not persisted to `ScanStore`. `RescanSelectedHost`, `CopyHostIp`, and `OpenHostHttp` only emit status/log messages; `ScanMode::RescanSelected` and `ScanMode::PortScanOnly` are disabled (`is_supported() == false`).
 - `network/capture.rs` + `main.rs`: `spawn_capture_thread` is invoked with `default_gateway = None`; captured flows and ARP alerts in `netsentinel-traffic.db` are not yet surfaced in UI or `network/topology.rs`.
 - `network/tls.rs`: uses `native-tls`; migration to `tokio-rustls` for full certificate chain/cipher visibility is pending.
 
@@ -593,7 +594,7 @@ Tests are embedded in-module using `#[cfg(test)]` blocks. Key test coverage incl
 - `types.rs` — Finding constructors, TTL estimation, service name mapping, serialization
 - `settings.rs` — Profile creation, serialization roundtrips, defaults
 - `history.rs` & `history_adapter.rs` — CRUD operations, 100-entry cap, legacy deserialization, paginated device summaries
-- `scan_store.rs` — SQLite schema migrations, sessions, devices, ports, paginated findings
+- `scan_store.rs` — SQLite schema migrations (v3), sessions, devices, ports, paginated findings, triage persistence
 - `scan_plan.rs` — Risk estimation, safe concurrency defaults, retry backoff, bounded channels
 - `baseline.rs` — Diff computation (new/removed hosts, port changes), SQLite roundtrip
 - `network/topology.rs` & `commands/topology.rs` — Graph construction, placeholder filtering

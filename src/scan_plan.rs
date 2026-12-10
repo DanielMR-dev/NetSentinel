@@ -42,11 +42,21 @@ impl std::fmt::Display for ScanMode {
 
 impl ScanMode {
     pub fn all() -> &'static [ScanMode] {
-        &[ScanMode::DiscoveryOnly, ScanMode::FullAudit]
+        &[
+            ScanMode::DiscoveryOnly,
+            ScanMode::PortScanOnly,
+            ScanMode::FullAudit,
+        ]
     }
 
     pub fn is_supported(self) -> bool {
-        matches!(self, ScanMode::DiscoveryOnly | ScanMode::FullAudit)
+        matches!(
+            self,
+            ScanMode::DiscoveryOnly
+                | ScanMode::PortScanOnly
+                | ScanMode::FullAudit
+                | ScanMode::RescanSelected
+        )
     }
 }
 
@@ -208,8 +218,8 @@ mod tests {
     #[test]
     fn exposed_scan_modes_are_only_supported_modes() {
         assert!(ScanMode::all().iter().all(|mode| mode.is_supported()));
-        assert!(!ScanMode::PortScanOnly.is_supported());
-        assert!(!ScanMode::RescanSelected.is_supported());
+        assert!(ScanMode::PortScanOnly.is_supported());
+        assert!(ScanMode::RescanSelected.is_supported());
     }
 
     #[tokio::test]

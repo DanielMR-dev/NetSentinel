@@ -7,7 +7,9 @@ use crate::scan_store::{
     clamp_limit, FindingSummary, Page, ScanSession, ScanSessionStatus, ScanSessionSummary,
     ScanStore, StoredDeviceSummary,
 };
-use crate::types::{Device, Finding, FindingSeverity, Port};
+use crate::types::{Device, Finding, FindingSeverity, FindingStatus, Port, TriageSnapshot};
+
+const MAX_HOST_NOTE_LEN: usize = 10_000;
 
 fn create_scan_store() -> Result<ScanStore, ScanError> {
     Ok(ScanStore::new(get_config_dir()?))
@@ -140,4 +142,43 @@ pub async fn list_scan_findings_page(
 pub async fn delete_scan_session(scan_id: String) -> Result<(), ScanError> {
     let _id = sanitize::validate_id(&scan_id)?;
     create_scan_store()?.delete_session(scan_id).await
+}
+
+pub async fn load_triage_snapshot() -> Result<TriageSnapshot, ScanError> {
+    create_scan_store()?.load_triage_snapshot().await
+}
+
+pub async fn set_finding_triage_status(
+    finding_id: String,
+    status: FindingStatus,
+) -> Result<(), ScanError> {
+    let trimmed = finding_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(ScanError::InvalidInput(
+            "Finding ID must be between 1 and 512 characters".to_string(),
+        ));
+    }
+    create_scan_store()?
+        .set_finding_status(trimmed.to_string(), status)
+        .await
+}
+
+pub async fn set_host_known_flag(ip: String, is_known: bool) -> Result<(), ScanError> {
+    let validated_ip = sanitize::validate_ip(&ip)?;
+    create_scan_store()?
+        .set_host_known(validated_ip.to_string(), is_known)
+        .await
+}
+
+pub async fn set_host_note(ip: String, note: String) -> Result<(), ScanError> {
+    let validated_ip = sanitize::validate_ip(&ip)?;
+    if note.len() > MAX_HOST_NOTE_LEN {
+        return Err(ScanError::InvalidInput(format!(
+            "Host note exceeds maximum length of {} bytes",
+            MAX_HOST_NOTE_LEN
+        )));
+    }
+    create_scan_store()?
+        .set_host_note(validated_ip.to_string(), note)
+        .await
 }

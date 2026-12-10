@@ -49,6 +49,76 @@ pub enum FindingConfidence {
     Low,
 }
 
+/// Analyst triage status for a security finding.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    #[default]
+    New,
+    AcceptedRisk,
+    FalsePositive,
+    Fixed,
+    NeedsReview,
+}
+
+impl FindingStatus {
+    pub fn all() -> &'static [FindingStatus] {
+        &[
+            FindingStatus::New,
+            FindingStatus::AcceptedRisk,
+            FindingStatus::FalsePositive,
+            FindingStatus::Fixed,
+            FindingStatus::NeedsReview,
+        ]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            FindingStatus::New => "New",
+            FindingStatus::AcceptedRisk => "Accepted Risk",
+            FindingStatus::FalsePositive => "False Positive",
+            FindingStatus::Fixed => "Fixed",
+            FindingStatus::NeedsReview => "Needs Review",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FindingStatus::New => "new",
+            FindingStatus::AcceptedRisk => "accepted_risk",
+            FindingStatus::FalsePositive => "false_positive",
+            FindingStatus::Fixed => "fixed",
+            FindingStatus::NeedsReview => "needs_review",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "new" => Some(Self::New),
+            "accepted_risk" | "accepted risk" => Some(Self::AcceptedRisk),
+            "false_positive" | "false positive" => Some(Self::FalsePositive),
+            "fixed" => Some(Self::Fixed),
+            "needs_review" | "needs review" => Some(Self::NeedsReview),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for FindingStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+/// Persisted analyst triage state loaded from SQLite on startup.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageSnapshot {
+    pub finding_statuses: std::collections::HashMap<String, FindingStatus>,
+    pub known_devices: std::collections::HashMap<String, bool>,
+    pub host_notes: std::collections::HashMap<String, String>,
+}
+
 /// CVE-specific details attached to normalized findings.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]

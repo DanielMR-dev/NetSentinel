@@ -10,7 +10,7 @@ use super::context::{emit_stage_lifecycle, wait_if_paused, PipelineContext};
 use crate::error::ScanError;
 use crate::events::AppEvent;
 use crate::network::timing::{TimingController, TimingTemplate};
-use crate::types::{Device, Port, PortState, ScanType};
+use crate::types::{Device, DeviceStatus, Port, PortState, ScanType};
 
 /// Stage 3: Port Scan
 /// Scans designated ports of live hosts using the configured scan type and timing settings.
@@ -35,13 +35,27 @@ pub async fn stage_port_scan(
             timestamp: chrono::Utc::now().timestamp(),
         });
         emit_stage_lifecycle(ctx.as_ref(), "port_scan", "skipped");
-        while let Some(device) = in_rx.recv().await {
-            wait_if_paused(&mut pause_rx).await;
-            if *cancel_rx.borrow() {
-                return Err(ScanError::Cancelled);
-            }
-            if out_tx.send(device).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err(ScanError::Cancelled);
+                    }
+                }
+                maybe_device = in_rx.recv() => {
+                    match maybe_device {
+                        Some(device) => {
+                            wait_if_paused(&mut pause_rx).await;
+                            if *cancel_rx.borrow() {
+                                return Err(ScanError::Cancelled);
+                            }
+                            if out_tx.send(device).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
             }
         }
         return Ok(());
@@ -135,67 +149,111 @@ pub async fn stage_port_scan(
                         None
                     };
 
-                    let ip_addr = match device.ip.parse::<std::net::Ipv4Addr>() {
+                    let parsed_ip = match device.ip.parse::<IpAddr>() {
                         Ok(ip) => ip,
                         Err(_) => {
-                            // If IPv6 or invalid, return device as-is
                             return Ok::<Device, ScanError>(device);
                         }
                     };
 
                     let timing_controller = TimingController::new(timing_c);
 
-                    let (scanned_ports, detected_ttl) = match scan_type_c {
-                        ScanType::Syn | ScanType::Fin | ScanType::Xmas | ScanType::Null => {
-                            if let Ok(scanner) = crate::network::tcp_raw_scan::RawTcpScanner::new_for_target(
-                                ip_addr,
-                                scan_type_c,
-                            ).await {
-                                scanner.scan_ports(ip_addr, &ports_c, &timing_controller).await
-                            } else {
-                                (vec![], None)
+                    let (scanned_ports, detected_ttl) = match parsed_ip {
+                        IpAddr::V6(_) => match scan_type_c {
+                            ScanType::Connect => {
+                                let timeout_ms =
+                                    timing_controller.connection_timeout().as_millis() as u64;
+                                let connect_ports = scan_ports_bounded(
+                                    ctx_c.clone(),
+                                    parsed_ip,
+                                    &ports_c,
+                                    timeout_ms,
+                                )
+                                .await;
+                                (connect_ports, None)
                             }
-                        }
-                        ScanType::Udp => {
-                            if udp_uses_raw {
-                                if let Ok(scanner) = crate::network::udp_raw_scan::UdpRawScanner::new_for_target(
-                                    ip_addr,
-                                ).await {
+                            ScanType::Udp => {
+                                let udp_ports = crate::network::udp_scan::scan_udp_ports(
+                                    parsed_ip,
+                                    &ports_c,
+                                    timing_controller.connection_timeout().as_millis() as u64,
+                                )
+                                .await;
+                                (udp_ports, None)
+                            }
+                            _ => {
+                                // Raw IPv6 scanning is not implemented; return device as-is
+                                return Ok::<Device, ScanError>(device);
+                            }
+                        },
+                        IpAddr::V4(ip_addr) => match scan_type_c {
+                            ScanType::Syn | ScanType::Fin | ScanType::Xmas | ScanType::Null => {
+                                if let Ok(scanner) =
+                                    crate::network::tcp_raw_scan::RawTcpScanner::new_for_target(
+                                        ip_addr,
+                                        scan_type_c,
+                                    )
+                                    .await
+                                {
                                     scanner.scan_ports(ip_addr, &ports_c, &timing_controller).await
+                                } else {
+                                    (vec![], None)
+                                }
+                            }
+                            ScanType::Udp => {
+                                if udp_uses_raw {
+                                    if let Ok(scanner) =
+                                        crate::network::udp_raw_scan::UdpRawScanner::new_for_target(
+                                            ip_addr,
+                                        )
+                                        .await
+                                    {
+                                        scanner.scan_ports(ip_addr, &ports_c, &timing_controller).await
+                                    } else {
+                                        let udp_ports = crate::network::udp_scan::scan_udp_ports(
+                                            IpAddr::V4(ip_addr),
+                                            &ports_c,
+                                            timing_controller.connection_timeout().as_millis()
+                                                as u64,
+                                        )
+                                        .await;
+                                        (udp_ports, None)
+                                    }
                                 } else {
                                     let udp_ports = crate::network::udp_scan::scan_udp_ports(
                                         IpAddr::V4(ip_addr),
                                         &ports_c,
                                         timing_controller.connection_timeout().as_millis() as u64,
-                                    ).await;
+                                    )
+                                    .await;
                                     (udp_ports, None)
                                 }
-                            } else {
-                                let udp_ports = crate::network::udp_scan::scan_udp_ports(
-                                    IpAddr::V4(ip_addr),
-                                    &ports_c,
-                                    timing_controller.connection_timeout().as_millis() as u64,
-                                ).await;
-                                (udp_ports, None)
                             }
-                        }
-                        ScanType::Sctp => {
-                            if let Ok(scanner) = crate::network::sctp_scan::SctpScanner::new_for_target(
-                                ip_addr,
-                            ).await {
-                                scanner.scan_ports(ip_addr, &ports_c, &timing_controller).await
-                            } else {
-                                (vec![], None)
+                            ScanType::Sctp => {
+                                if let Ok(scanner) =
+                                    crate::network::sctp_scan::SctpScanner::new_for_target(ip_addr)
+                                        .await
+                                {
+                                    scanner.scan_ports(ip_addr, &ports_c, &timing_controller).await
+                                } else {
+                                    (vec![], None)
+                                }
                             }
-                        }
-                        ScanType::Connect => {
-                            let ip = IpAddr::V4(ip_addr);
-                            let timeout_ms = timing_controller.connection_timeout().as_millis() as u64;
-                            let connect_ports = scan_ports_bounded(ctx_c.clone(), ip, &ports_c, timeout_ms).await;
-                            (connect_ports, None)
-                        }
+                            ScanType::Connect => {
+                                let ip = IpAddr::V4(ip_addr);
+                                let timeout_ms =
+                                    timing_controller.connection_timeout().as_millis() as u64;
+                                let connect_ports =
+                                    scan_ports_bounded(ctx_c.clone(), ip, &ports_c, timeout_ms)
+                                        .await;
+                                (connect_ports, None)
+                            }
+                        },
                     };
 
+                    if scanned_ports.iter().any(|p| p.state == PortState::Open) {
+                        device.status = DeviceStatus::Online;
+                    }
                     device.ports = scanned_ports;
                     if let Some(ttl) = detected_ttl {
                         device.os = Some(format!("TTL: {}", ttl));

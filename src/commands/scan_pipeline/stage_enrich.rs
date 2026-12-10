@@ -20,6 +20,7 @@ use crate::types::{Device, PortState};
 /// and executes Web Audits and Active Checks if configured. Governed by the enrichment semaphore.
 pub async fn stage_enrichment(
     ctx: Arc<PipelineContext>,
+    enable_enrichment: bool,
     web_audit_profile: Option<WebAuditProfile>,
     enable_active_checks: bool,
     mut in_rx: mpsc::Receiver<Device>,
@@ -28,6 +29,40 @@ pub async fn stage_enrichment(
     let mut join_set = JoinSet::new();
     let mut pause_rx = ctx.pause_rx.clone();
     let mut cancel_rx = ctx.cancel_rx.clone();
+
+    if !enable_enrichment {
+        let _ = ctx.event_tx.send(AppEvent::ScanLog {
+            level: "info".to_string(),
+            message: "Service enrichment skipped for current scan mode".to_string(),
+            target: None,
+            timestamp: chrono::Utc::now().timestamp(),
+        });
+        emit_stage_lifecycle(ctx.as_ref(), "enrichment", "skipped");
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err(ScanError::Cancelled);
+                    }
+                }
+                maybe_device = in_rx.recv() => {
+                    match maybe_device {
+                        Some(device) => {
+                            wait_if_paused(&mut pause_rx).await;
+                            if *cancel_rx.borrow() {
+                                return Err(ScanError::Cancelled);
+                            }
+                            if out_tx.send(device).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
 
     let _ = ctx.event_tx.send(AppEvent::ScanLog {
         level: "info".to_string(),

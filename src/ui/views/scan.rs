@@ -957,10 +957,16 @@ fn device_detail_panel<'a>(
         ]
         .align_y(Alignment::Center),
         row![
-            button(text("Re-scan").size(10))
-                .padding([4, 8])
-                .style(theme::secondary_button)
-                .on_press(Message::RescanSelectedHost(device.ip.clone())),
+            if app.is_scanning {
+                button(text("Re-scan").size(10))
+                    .padding([4, 8])
+                    .style(theme::secondary_button)
+            } else {
+                button(text("Re-scan").size(10))
+                    .padding([4, 8])
+                    .style(theme::secondary_button)
+                    .on_press(Message::RescanSelectedHost(device.ip.clone()))
+            },
             button(text("Export").size(10))
                 .padding([4, 8])
                 .style(theme::secondary_button)
@@ -1153,7 +1159,7 @@ fn history_tab<'a>(device: &'a crate::types::Device, known: bool) -> iced::Eleme
     column![
         widgets::info_row("Last seen:", format_timestamp(device.last_seen)),
         widgets::info_row("Known device:", known.to_string()),
-        text("Persistent per-host history is not enabled for this milestone.")
+        text("Triage note and known-host status are persisted locally across sessions.")
             .color(TEXT_MUTED)
             .size(12),
     ]

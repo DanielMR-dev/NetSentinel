@@ -56,10 +56,6 @@ pub async fn start_scan(
     let _validated_cidr = sanitize::validate_cidr(&cidr)?;
     let _validated_timeout = sanitize::validate_timeout_ms(timeout_ms)?;
 
-    if scan_ports && !ports.is_empty() {
-        sanitize::validate_ports(&ports)?;
-    }
-
     let mut effective_scan_type = scan_type.unwrap_or_default();
     let effective_timing = timing_template.unwrap_or_default();
     let effective_scan_mode = scan_mode.unwrap_or_default();
@@ -69,6 +65,36 @@ pub async fn start_scan(
             effective_scan_mode
         )));
     }
+
+    let skip_liveness_probe = matches!(
+        effective_scan_mode,
+        ScanMode::PortScanOnly | ScanMode::RescanSelected
+    );
+    let enable_port_scan = match effective_scan_mode {
+        ScanMode::DiscoveryOnly => false,
+        ScanMode::PortScanOnly | ScanMode::RescanSelected => true,
+        ScanMode::FullAudit => scan_ports,
+    };
+    if !ports.is_empty() && enable_port_scan {
+        sanitize::validate_ports(&ports)?;
+    }
+    let effective_ports = if enable_port_scan {
+        if ports.is_empty() {
+            crate::network::host_discovery::DEFAULT_PORTS.to_vec()
+        } else {
+            ports
+        }
+    } else {
+        Vec::new()
+    };
+    let enable_enrichment = matches!(
+        effective_scan_mode,
+        ScanMode::FullAudit | ScanMode::RescanSelected
+    );
+    let enable_findings = matches!(
+        effective_scan_mode,
+        ScanMode::FullAudit | ScanMode::RescanSelected
+    );
 
     // Helper closure to send log events
     let send_log = |level: &str, message: &str, target: Option<&str>| {
@@ -157,7 +183,7 @@ pub async fn start_scan(
     state.set_total_hosts(total_hosts);
 
     // Resolve settings parameters
-    let (safe_hosts, safe_ports) = safe_concurrency_defaults(total_hosts as usize, ports.len());
+    let (safe_hosts, safe_ports) = safe_concurrency_defaults(total_hosts as usize, effective_ports.len());
     let effective_max_concurrent = max_concurrent_hosts
         .map(|value| value as usize)
         .unwrap_or(safe_hosts)
@@ -212,8 +238,8 @@ pub async fn start_scan(
             started_at: chrono::Utc::now().timestamp(),
             config: StoredScanConfig {
                 timeout_ms,
-                scan_ports,
-                ports: ports.clone(),
+                scan_ports: enable_port_scan,
+                ports: effective_ports.clone(),
                 max_concurrent_hosts,
                 max_concurrent_ports,
                 discovery_methods: Some(methods.clone()),
@@ -335,6 +361,7 @@ pub async fn start_scan(
             cidr_c2,
             methods_c,
             retry_count_c,
+            skip_liveness_probe,
             target_rx,
             discovery_tx,
         )
@@ -348,11 +375,7 @@ pub async fn start_scan(
 
     // Spawn Stage 3: Port Scan
     let ctx_c3 = ctx.clone();
-    let ports_c = if scan_ports && !matches!(effective_scan_mode, ScanMode::DiscoveryOnly) {
-        ports.clone()
-    } else {
-        Vec::new()
-    };
+    let ports_c = effective_ports;
     let scan_type_c = effective_scan_type.clone();
     let timing_template_c = effective_timing;
     pipeline.spawn(async move {
@@ -374,16 +397,16 @@ pub async fn start_scan(
 
     // Spawn Stage 4: Enrichment
     let ctx_c4 = ctx.clone();
-    let web_profile_c = if matches!(effective_scan_mode, ScanMode::FullAudit) {
+    let web_profile_c = if enable_enrichment {
         web_audit_profile.clone()
     } else {
         None
     };
-    let run_active_c =
-        run_active_checks.unwrap_or(false) && matches!(effective_scan_mode, ScanMode::FullAudit);
+    let run_active_c = enable_enrichment && run_active_checks.unwrap_or(false);
     pipeline.spawn(async move {
         if let Err(e) = crate::commands::scan_pipeline::stage_enrichment(
             ctx_c4,
+            enable_enrichment,
             web_profile_c,
             run_active_c,
             port_rx,
@@ -400,8 +423,13 @@ pub async fn start_scan(
     // Spawn Stage 5: Finding Generation
     let ctx_c5 = ctx.clone();
     pipeline.spawn(async move {
-        if let Err(e) =
-            crate::commands::scan_pipeline::stage_finding_gen(ctx_c5, enrich_rx, finding_tx).await
+        if let Err(e) = crate::commands::scan_pipeline::stage_finding_gen(
+            ctx_c5,
+            enable_findings,
+            enrich_rx,
+            finding_tx,
+        )
+        .await
         {
             if !matches!(e, ScanError::Cancelled) {
                 tracing::error!("Stage 5 (Finding Gen) failed: {}", e);

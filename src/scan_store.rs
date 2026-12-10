@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::ScanError;
 use crate::types::{
     Device, DeviceStatus, Finding, FindingCategory, FindingConfidence, FindingSeverity,
-    FindingSource, Port, PortState,
+    FindingSource, FindingStatus, Port, PortState, TriageSnapshot,
 };
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_PAGE_LIMIT: u32 = 500;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -306,6 +306,42 @@ impl ScanStore {
         .map_err(|e| ScanError::ScanStoreError(format!("Scan findings list task failed: {}", e)))?
     }
 
+    pub async fn set_finding_status(
+        &self,
+        finding_id: String,
+        status: FindingStatus,
+    ) -> Result<(), ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.set_finding_status_blocking(&finding_id, status))
+            .await
+            .map_err(|e| {
+                ScanError::ScanStoreError(format!("Finding status save task failed: {}", e))
+            })?
+    }
+
+    pub async fn set_host_known(&self, ip: String, is_known: bool) -> Result<(), ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.set_host_known_blocking(&ip, is_known))
+            .await
+            .map_err(|e| ScanError::ScanStoreError(format!("Host known save task failed: {}", e)))?
+    }
+
+    pub async fn set_host_note(&self, ip: String, note: String) -> Result<(), ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.set_host_note_blocking(&ip, &note))
+            .await
+            .map_err(|e| ScanError::ScanStoreError(format!("Host note save task failed: {}", e)))?
+    }
+
+    pub async fn load_triage_snapshot(&self) -> Result<TriageSnapshot, ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.load_triage_snapshot_blocking())
+            .await
+            .map_err(|e| {
+                ScanError::ScanStoreError(format!("Triage snapshot load task failed: {}", e))
+            })?
+    }
+
     fn open_connection(&self) -> Result<Connection, ScanError> {
         if let Some(parent) = self.db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| {
@@ -317,6 +353,7 @@ impl ScanStore {
             ScanError::ScanStoreError(format!("Failed to open scan store database: {}", e))
         })?;
 
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -419,6 +456,19 @@ impl ScanStore {
                 value_json TEXT NOT NULL,
                 PRIMARY KEY (scan_id, key),
                 FOREIGN KEY (scan_id) REFERENCES scan_sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS finding_triage (
+                finding_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS host_triage (
+                ip TEXT PRIMARY KEY,
+                is_known INTEGER NOT NULL DEFAULT 0,
+                note TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_scan_sessions_started_at
@@ -916,6 +966,132 @@ impl ScanStore {
             limit,
             offset,
         })
+    }
+
+    fn set_finding_status_blocking(
+        &self,
+        finding_id: &str,
+        status: FindingStatus,
+    ) -> Result<(), ScanError> {
+        self.initialize_blocking()?;
+        let conn = self.open_connection()?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO finding_triage (finding_id, status, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(finding_id) DO UPDATE SET
+                status = excluded.status,
+                updated_at = excluded.updated_at",
+            params![finding_id, status.as_str(), now],
+        )
+        .map_err(|e| {
+            ScanError::ScanStoreError(format!("Failed to persist finding triage status: {}", e))
+        })?;
+        Ok(())
+    }
+
+    fn set_host_known_blocking(&self, ip: &str, is_known: bool) -> Result<(), ScanError> {
+        self.initialize_blocking()?;
+        let conn = self.open_connection()?;
+        let now = chrono::Utc::now().timestamp();
+        let known_int: i64 = if is_known { 1 } else { 0 };
+        conn.execute(
+            "INSERT INTO host_triage (ip, is_known, note, updated_at)
+             VALUES (?1, ?2, '', ?3)
+             ON CONFLICT(ip) DO UPDATE SET
+                is_known = excluded.is_known,
+                updated_at = excluded.updated_at",
+            params![ip, known_int, now],
+        )
+        .map_err(|e| {
+            ScanError::ScanStoreError(format!("Failed to persist host known flag: {}", e))
+        })?;
+        Ok(())
+    }
+
+    fn set_host_note_blocking(&self, ip: &str, note: &str) -> Result<(), ScanError> {
+        self.initialize_blocking()?;
+        let conn = self.open_connection()?;
+        let now = chrono::Utc::now().timestamp();
+        conn.execute(
+            "INSERT INTO host_triage (ip, is_known, note, updated_at)
+             VALUES (?1, 0, ?2, ?3)
+             ON CONFLICT(ip) DO UPDATE SET
+                note = excluded.note,
+                updated_at = excluded.updated_at",
+            params![ip, note, now],
+        )
+        .map_err(|e| ScanError::ScanStoreError(format!("Failed to persist host note: {}", e)))?;
+        Ok(())
+    }
+
+    fn load_triage_snapshot_blocking(&self) -> Result<TriageSnapshot, ScanError> {
+        self.initialize_blocking()?;
+        let conn = self.open_connection()?;
+        let mut snapshot = TriageSnapshot::default();
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT finding_id, status FROM finding_triage")
+                .map_err(|e| {
+                    ScanError::ScanStoreError(format!(
+                        "Failed to prepare finding triage load: {}",
+                        e
+                    ))
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let finding_id: String = row.get(0)?;
+                    let status_raw: String = row.get(1)?;
+                    let status = FindingStatus::from_str(&status_raw).ok_or_else(|| {
+                        to_sql_error(ScanError::ScanStoreError(format!(
+                            "Unknown finding triage status '{}'",
+                            status_raw
+                        )))
+                    })?;
+                    Ok((finding_id, status))
+                })
+                .map_err(|e| {
+                    ScanError::ScanStoreError(format!("Failed to query finding triage: {}", e))
+                })?;
+
+            for row in rows {
+                let (finding_id, status) = row.map_err(|e| {
+                    ScanError::ScanStoreError(format!("Failed to read finding triage row: {}", e))
+                })?;
+                snapshot.finding_statuses.insert(finding_id, status);
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare("SELECT ip, is_known, note FROM host_triage")
+                .map_err(|e| {
+                    ScanError::ScanStoreError(format!("Failed to prepare host triage load: {}", e))
+                })?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let ip: String = row.get(0)?;
+                    let is_known: i64 = row.get(1)?;
+                    let note: String = row.get(2)?;
+                    Ok((ip, is_known != 0, note))
+                })
+                .map_err(|e| {
+                    ScanError::ScanStoreError(format!("Failed to query host triage: {}", e))
+                })?;
+
+            for row in rows {
+                let (ip, is_known, note) = row.map_err(|e| {
+                    ScanError::ScanStoreError(format!("Failed to read host triage row: {}", e))
+                })?;
+                snapshot.known_devices.insert(ip.clone(), is_known);
+                if !note.is_empty() {
+                    snapshot.host_notes.insert(ip, note);
+                }
+            }
+        }
+
+        Ok(snapshot)
     }
 }
 
@@ -1614,5 +1790,45 @@ mod tests {
         assert_eq!(summary.cvss_score, Some(9.8));
         assert_eq!(summary.epss_probability, Some(0.9));
         assert!(summary.risk_score > 0.0);
+    }
+
+    #[tokio::test]
+    async fn triage_persistence_roundtrips_without_overwriting_peer_fields() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let store = store(tmp.path());
+
+        store
+            .set_finding_status("cve:192-168-1-10:22:cve-2026-0001".to_string(), FindingStatus::AcceptedRisk)
+            .await
+            .expect("set finding status");
+        store
+            .set_host_known("192.168.1.10".to_string(), true)
+            .await
+            .expect("set host known");
+        store
+            .set_host_note("192.168.1.10".to_string(), "Bastion host".to_string())
+            .await
+            .expect("set host note");
+        store
+            .set_host_known("192.168.1.10".to_string(), false)
+            .await
+            .expect("update host known");
+
+        let snapshot = store
+            .load_triage_snapshot()
+            .await
+            .expect("load triage snapshot");
+        assert_eq!(
+            snapshot
+                .finding_statuses
+                .get("cve:192-168-1-10:22:cve-2026-0001")
+                .copied(),
+            Some(FindingStatus::AcceptedRisk)
+        );
+        assert_eq!(snapshot.known_devices.get("192.168.1.10").copied(), Some(false));
+        assert_eq!(
+            snapshot.host_notes.get("192.168.1.10").map(String::as_str),
+            Some("Bastion host")
+        );
     }
 }

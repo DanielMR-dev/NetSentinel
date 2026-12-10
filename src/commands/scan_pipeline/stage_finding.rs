@@ -18,12 +18,46 @@ const MAX_CONCURRENT_CVE_LOOKUPS: usize = 8;
 /// Generates CVE alerts and Finding structures, and updates the device.
 pub async fn stage_finding_gen(
     ctx: Arc<PipelineContext>,
+    enable_findings: bool,
     mut in_rx: mpsc::Receiver<Device>,
     out_tx: mpsc::Sender<(Device, Vec<Finding>)>,
 ) -> Result<(), ScanError> {
     let mut join_set = JoinSet::new();
     let mut pause_rx = ctx.pause_rx.clone();
     let mut cancel_rx = ctx.cancel_rx.clone();
+
+    if !enable_findings {
+        let _ = ctx.event_tx.send(AppEvent::ScanLog {
+            level: "info".to_string(),
+            message: "Finding generation skipped for current scan mode".to_string(),
+            target: None,
+            timestamp: chrono::Utc::now().timestamp(),
+        });
+        loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        return Err(ScanError::Cancelled);
+                    }
+                }
+                maybe_device = in_rx.recv() => {
+                    match maybe_device {
+                        Some(device) => {
+                            wait_if_paused(&mut pause_rx).await;
+                            if *cancel_rx.borrow() {
+                                return Err(ScanError::Cancelled);
+                            }
+                            if out_tx.send((device, Vec::new())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
 
     let _ = ctx.event_tx.send(AppEvent::ScanLog {
         level: "info".to_string(),

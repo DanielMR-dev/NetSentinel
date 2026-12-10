@@ -80,12 +80,14 @@ async fn emit_discovery_result(
 
 /// Stage 2: Host Discovery
 /// Discovers live hosts using configured methods. Runs passive resolution (NetBIOS, mDNS, IPv6)
-/// in parallel, and processes targets from the input channel via active TCP pings.
+/// in parallel, and processes targets from the input channel via active TCP pings (or direct
+/// pass-through when `skip_liveness_probe` is set).
 pub async fn stage_host_discovery(
     ctx: Arc<PipelineContext>,
     cidr_str: String,
     discovery_methods: Vec<String>,
     retry_count: u8,
+    skip_liveness_probe: bool,
     mut in_rx: mpsc::Receiver<IpAddr>,
     out_tx: mpsc::Sender<Device>,
 ) -> Result<(), ScanError> {
@@ -97,10 +99,17 @@ pub async fn stage_host_discovery(
     let use_arp = discovery_methods.iter().any(|m| m == "arp");
     let total_hosts = ctx.state.get_total_hosts();
 
+    let mode_desc = if skip_liveness_probe {
+        "direct target pass-through (liveness probe skipped)"
+    } else {
+        "active + passive host discovery"
+    };
+
     let _ = ctx.event_tx.send(AppEvent::ScanLog {
         level: "info".to_string(),
         message: format!(
-            "Starting host discovery stage (max {} concurrent, {} retries)",
+            "Starting host discovery stage: {} (max {} concurrent, {} retries)",
+            mode_desc,
             ctx.host_semaphore.available_permits(),
             retry_count
         ),
@@ -110,7 +119,7 @@ pub async fn stage_host_discovery(
     emit_stage_lifecycle(ctx.as_ref(), "discovery", "started");
 
     // Reconstruct network for broadcast address if ARP/NetBIOS is enabled
-    let bcast_addr = if use_arp {
+    let bcast_addr = if use_arp && !skip_liveness_probe {
         if let Ok(network) = cidr::validate_cidr(&cidr_str) {
             let ipv4 = network.ip();
             Some(Ipv4Addr::new(
@@ -126,8 +135,8 @@ pub async fn stage_host_discovery(
         None
     };
 
-    // Spawn passive/supplementary discovery task if ARP is enabled
-    if use_arp {
+    // Spawn passive/supplementary discovery task only during full discovery sweeps
+    if use_arp && !skip_liveness_probe {
         let ctx_clone = ctx.clone();
         join_set.spawn(async move {
             let mut passive_devices = Vec::new();
@@ -222,10 +231,18 @@ pub async fn stage_host_discovery(
                 join_set.spawn(async move {
                     let _permit = sem_permit; // Hold permit during check
 
-                    let is_alive = check_host_alive_with_retry(ip, retry_count as u32).await;
+                    let is_alive = if skip_liveness_probe {
+                        true
+                    } else {
+                        check_host_alive_with_retry(ip, retry_count as u32).await
+                    };
                     if is_alive {
                         let mut device = Device::new(ip.to_string());
-                        device.status = DeviceStatus::Online;
+                        device.status = if skip_liveness_probe {
+                            DeviceStatus::Unknown
+                        } else {
+                            DeviceStatus::Online
+                        };
 
                         // Try to get MAC address from ARP cache
                         let provider = crate::network::platform::create_arp_provider();

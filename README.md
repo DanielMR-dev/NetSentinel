@@ -19,6 +19,7 @@ Features are grouped by maturity. Items in **Experimental** have initial impleme
 - **Baseline Snapshots** — Save network state (from active scan or `ScanStore`) as SQLite-backed baselines and diff against future scans
 - **Advanced Search, Filter & Sortable Tables** — Real-time filtering by query, device status, open ports, and findings, plus click-to-sort columns (`IP`, `MAC`, `Vendor`, `Hostname`, `Open Ports`, `Findings`, `Last Seen`)
 - **Analytical Results & Findings Inspection** — Risk overview panel, filterable findings list (`severity`, `host`, `category`, exploitable/external-like toggles), tabbed device details (`Overview`, `Ports`, `Services`, `Findings`, `TLS`, `Web`, `History`), and searchable/exportable scan logs
+- **Persistent Analyst Triage, Scan Modes & Host Actions** — SQLite-backed finding triage statuses (`New`, `Accepted Risk`, `False Positive`, `Fixed`, `Needs Review`), known-device markers, and debounced host notes (`scan_results.db`); active `DiscoveryOnly`, `PortScanOnly`, `FullAudit`, and `RescanSelected` single-host rescan modes; plus clipboard IP copy and validated HTTP/HTTPS browser launch actions
 - **EPSS Integration & Risk Scoring** — CVSS + EPSS enrichment and deterministic 0–100 risk scoring for findings and devices
 - **Dark Theme** — Built-in dark theme with a centralized color token system (`ui/theme.rs`)
 - **Real-time Progress** — Live progress bar, host/target counters, pause/resume/cancel controls, and buffered scan logs
@@ -52,7 +53,6 @@ These modules are implemented and wired into the UI/scan pipeline but may be inc
 
 ### Planned
 
-- **Persistent Triage & Single-Host Rescan** — Persist per-finding triage statuses (`New`, `Accepted Risk`, `False Positive`, `Fixed`, `Needs Review`), known-device markers, and host notes in `ScanStore`; enable `RescanSelected` and `PortScanOnly` scan modes plus clipboard copy and browser launch actions
 - **Live Traffic & Threat UI Integration** — Surface captured flows and ARP spoofing alerts from `netsentinel-traffic.db` in Dashboard/Topology
 - **Scheduled Scans** — Persist and execute recurring scan schedules (currently scaffolding in `commands/scheduler.rs`)
 - **Advanced Configurable Reporting** — Expose `ReportConfig` / `ComplianceFramework` templates and structured JSON/CSV report generation via `ReportGenerator` (`reporting/advanced.rs`)
@@ -143,7 +143,7 @@ The project follows a unified architecture within a single Rust binary, eliminat
 | Settings profiles | JSON | `{config_dir}/profiles.json` |
 | Current settings | JSON | `{config_dir}/current_settings.json` |
 | Scan history index | JSON (capped at 100) | `{config_dir}/scan_history.json` |
-| Scan results & findings | SQLite (`ScanStore`) | `{config_dir}/scan_results.db` |
+| Scan results, findings & triage | SQLite (`ScanStore`) | `{config_dir}/scan_results.db` |
 | Baselines | SQLite | `{config_dir}/baselines.db` |
 | CVE database | SQLite (extracted from `assets/cve-database.db`) | `{local_data_dir}/com.netsentinel.app/cve-database.db` |
 | Captured flows & alerts | SQLite (`capture.rs`) | `{local_data_dir}/com.netsentinel.app/netsentinel-traffic.db` |

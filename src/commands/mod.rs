@@ -69,7 +69,8 @@ pub use scan::{get_scan_results, pause_scan, resume_scan, start_scan, stop_scan}
 pub use scan_store::{
     complete_scan_session, create_scan_session, delete_scan_session, get_stored_scan_device,
     initialize_scan_store, insert_scan_finding, list_scan_devices, list_scan_findings_page,
-    list_scan_sessions, update_scan_progress, upsert_scan_device, upsert_scan_port,
+    list_scan_sessions, load_triage_snapshot, set_finding_triage_status, set_host_known_flag,
+    set_host_note, update_scan_progress, upsert_scan_device, upsert_scan_port,
 };
 
 // Re-export scan store summary types

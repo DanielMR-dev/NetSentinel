@@ -30,7 +30,8 @@ use crate::network::web_audit::WebAuditProfile;
 use crate::scan_store::StoredDeviceSummary;
 use crate::settings::{SettingsDiscoveryMethod, SettingsProfile};
 use crate::state::SharedScanState;
-use crate::types::{Device, Finding, FindingSeverity, ScanType, TopologyGraph};
+pub use crate::types::FindingStatus;
+use crate::types::{Device, Finding, FindingSeverity, ScanType, TopologyGraph, TriageSnapshot};
 
 pub mod theme;
 pub mod views;
@@ -98,43 +99,6 @@ pub enum GuidedScanProfile {
     DeepAudit,
     WebServicesAudit,
     StealthRawScan,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FindingStatus {
-    New,
-    AcceptedRisk,
-    FalsePositive,
-    Fixed,
-    NeedsReview,
-}
-
-impl FindingStatus {
-    pub fn all() -> &'static [FindingStatus] {
-        &[
-            FindingStatus::New,
-            FindingStatus::AcceptedRisk,
-            FindingStatus::FalsePositive,
-            FindingStatus::Fixed,
-            FindingStatus::NeedsReview,
-        ]
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            FindingStatus::New => "New",
-            FindingStatus::AcceptedRisk => "Accepted Risk",
-            FindingStatus::FalsePositive => "False Positive",
-            FindingStatus::Fixed => "Fixed",
-            FindingStatus::NeedsReview => "Needs Review",
-        }
-    }
-}
-
-impl std::fmt::Display for FindingStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.label())
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +279,10 @@ pub enum Message {
     OpenHostHttp(String, bool),
     ToggleKnownDevice(String),
     HostNoteChanged(String, String),
+    DebouncedSaveHostNote(String, String, u64),
+    TriageLoaded(Result<TriageSnapshot, String>),
+    TriageSaved(Result<(), String>),
+    HostUrlOpened(Result<String, String>),
     LogSeverityFilterChanged(LogSeverityFilter),
     LogSearchChanged(String),
     LogAutoScrollToggled(bool),
@@ -487,6 +455,8 @@ pub struct NetSentinelApp {
     pub device_detail_tab: DeviceDetailTab,
     pub known_devices: HashMap<String, bool>,
     pub host_notes: HashMap<String, String>,
+    rescan_target_cidr: Option<String>,
+    note_save_seq: u64,
     pub log_severity_filter: LogSeverityFilter,
     pub log_search: String,
     pub log_auto_scroll: bool,
@@ -589,6 +559,8 @@ impl NetSentinelApp {
             device_detail_tab: DeviceDetailTab::Overview,
             known_devices: HashMap::new(),
             host_notes: HashMap::new(),
+            rescan_target_cidr: None,
+            note_save_seq: 0,
             log_severity_filter: LogSeverityFilter::All,
             log_search: String::new(),
             log_auto_scroll: true,
@@ -633,6 +605,7 @@ impl NetSentinelApp {
             load_settings_profiles(),
             load_history(),
             load_baselines(),
+            load_triage_snapshot(),
             ipc_task,
         ]);
 
@@ -1004,6 +977,37 @@ impl NetSentinelApp {
         }
     }
 
+    fn effective_scan_ports_enabled(&self) -> bool {
+        match self.scan_mode {
+            crate::scan_plan::ScanMode::DiscoveryOnly => false,
+            crate::scan_plan::ScanMode::PortScanOnly
+            | crate::scan_plan::ScanMode::RescanSelected => true,
+            crate::scan_plan::ScanMode::FullAudit => {
+                self.settings_profile.scan_config.scan_ports_enabled
+            }
+        }
+    }
+
+    fn resolve_effective_scan_ports(&self) -> Result<(Vec<u16>, Option<String>), String> {
+        if !self.effective_scan_ports_enabled() {
+            return Ok((Vec::new(), None));
+        }
+
+        let (parsed_ports, warning) =
+            crate::network::sanitize::parse_port_expression(&self.scan_ports_str)
+                .map_err(|e| e.to_string())?;
+
+        let mut ports = if parsed_ports.is_empty() {
+            self.settings_profile.scan_config.effective_ports()
+        } else {
+            parsed_ports
+        };
+        if ports.is_empty() {
+            ports = crate::network::host_discovery::DEFAULT_PORTS.to_vec();
+        }
+        Ok((ports, warning))
+    }
+
     /// Validate the current scan CIDR and port expression, populating UI error
     /// and warning fields. Returns true if the inputs are valid.
     fn validate_scan_inputs(&mut self) -> bool {
@@ -1017,7 +1021,7 @@ impl NetSentinelApp {
             }
         }
 
-        if self.settings_profile.scan_config.scan_ports_enabled {
+        if self.effective_scan_ports_enabled() {
             match crate::network::sanitize::parse_port_expression(&self.scan_ports_str) {
                 Ok((_, warning)) => {
                     self.scan_ports_warning = warning;
@@ -1038,16 +1042,11 @@ impl NetSentinelApp {
     }
 
     fn prepare_scan_confirmation(&mut self) {
-        let ports_per_host = if self.settings_profile.scan_config.scan_ports_enabled {
-            crate::network::sanitize::parse_port_expression(&self.scan_ports_str)
-                .map(|(ports, _)| {
-                    if ports.is_empty() {
-                        self.settings_profile.scan_config.effective_ports().len()
-                    } else {
-                        ports.len()
-                    }
-                })
-                .unwrap_or_else(|_| self.settings_profile.scan_config.effective_ports().len())
+        let ports_enabled = self.effective_scan_ports_enabled();
+        let ports_per_host = if ports_enabled {
+            self.resolve_effective_scan_ports()
+                .map(|(ports, _)| ports.len())
+                .unwrap_or(crate::network::host_discovery::DEFAULT_PORTS.len())
         } else {
             0
         };
@@ -1061,7 +1060,7 @@ impl NetSentinelApp {
             .unwrap_or_else(|| "Unknown".to_string());
         self.scan_confirm_work_units = estimate.as_ref().map(|value| value.work_units).unwrap_or(0);
 
-        self.scan_confirm_port_summary = if self.settings_profile.scan_config.scan_ports_enabled {
+        self.scan_confirm_port_summary = if ports_enabled {
             match crate::network::sanitize::parse_port_expression(&self.scan_ports_str) {
                 Ok((ports, _)) if !ports.is_empty() => format!("{} ports", ports.len()),
                 _ => "default ports".to_string(),
@@ -1296,36 +1295,28 @@ impl NetSentinelApp {
                     return Task::none();
                 }
 
-                let scan_ports_enabled = self.settings_profile.scan_config.scan_ports_enabled;
-                let scan_ports_enabled = scan_ports_enabled
-                    && !matches!(self.scan_mode, crate::scan_plan::ScanMode::DiscoveryOnly);
+                let scan_ports_enabled = self.effective_scan_ports_enabled();
+                self.rescan_target_cidr = None;
 
-                // Resolve ports from the scan page input or from settings.
-                let parsed_ports = if scan_ports_enabled {
-                    match crate::network::sanitize::parse_port_expression(&self.scan_ports_str) {
-                        Ok((ports, warning)) => {
-                            self.scan_ports_warning = warning;
-                            ports
-                        }
-                        Err(e) => {
-                            self.scan_ports_error = Some(e.to_string());
-                            return Task::none();
-                        }
+                // Resolve ports from the scan page input, settings, or default port list.
+                let ports = match self.resolve_effective_scan_ports() {
+                    Ok((ports, warning)) => {
+                        self.scan_ports_warning = warning;
+                        self.scan_ports_error = None;
+                        ports
                     }
-                } else {
-                    Vec::new()
-                };
-
-                let ports = if parsed_ports.is_empty() {
-                    self.settings_profile.scan_config.effective_ports()
-                } else {
-                    parsed_ports
+                    Err(e) => {
+                        self.scan_ports_error = Some(e);
+                        return Task::none();
+                    }
                 };
 
                 self.is_scanning = true;
                 self.is_paused = false;
                 self.scan_progress = 0.0;
                 self.scan_scanned = 0;
+                self.scan_total = 0;
+                self.scan_current_target.clear();
                 self.discovered_devices.clear();
                 self.findings.clear();
                 self.selected_finding = None;
@@ -1405,21 +1396,16 @@ impl NetSentinelApp {
 
                 let is_first_use = self.history_entries.is_empty();
                 self.prepare_scan_confirmation();
+                let ports_per_host = if self.effective_scan_ports_enabled() {
+                    self.resolve_effective_scan_ports()
+                        .map(|(ports, _)| ports.len())
+                        .unwrap_or(crate::network::host_discovery::DEFAULT_PORTS.len())
+                } else {
+                    0
+                };
                 let requires_large_scan_confirmation = crate::scan_plan::estimate_scan(
                     &self.scan_cidr,
-                    if self.settings_profile.scan_config.scan_ports_enabled {
-                        crate::network::sanitize::parse_port_expression(&self.scan_ports_str)
-                            .map(|(ports, _)| {
-                                if ports.is_empty() {
-                                    self.settings_profile.scan_config.effective_ports().len()
-                                } else {
-                                    ports.len()
-                                }
-                            })
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    },
+                    ports_per_host,
                     self.scan_mode,
                 )
                 .map(|estimate| estimate.requires_confirmation)
@@ -1515,8 +1501,18 @@ impl NetSentinelApp {
 
             Message::ScanModeSelected(scan_mode) => {
                 if scan_mode.is_supported() {
+                    let prev_mode = self.scan_mode;
                     self.scan_mode = scan_mode;
                     self.settings_profile.scan_config.scan_mode = scan_mode;
+                    if matches!(
+                        scan_mode,
+                        crate::scan_plan::ScanMode::PortScanOnly
+                            | crate::scan_plan::ScanMode::RescanSelected
+                    ) || (matches!(prev_mode, crate::scan_plan::ScanMode::DiscoveryOnly)
+                        && !matches!(scan_mode, crate::scan_plan::ScanMode::DiscoveryOnly))
+                    {
+                        self.settings_profile.scan_config.scan_ports_enabled = true;
+                    }
                 }
                 Task::none()
             }
@@ -1568,7 +1564,22 @@ impl NetSentinelApp {
                 self.is_scanning = false;
                 self.is_paused = false;
                 self.scan_progress = 1.0;
-                self.discovered_devices = devices;
+                let rescan_cidr = self.rescan_target_cidr.take();
+                if rescan_cidr.is_some() {
+                    for device in devices {
+                        if let Some(existing) = self
+                            .discovered_devices
+                            .iter_mut()
+                            .find(|existing| existing.ip == device.ip)
+                        {
+                            *existing = device;
+                        } else {
+                            self.discovered_devices.push(device);
+                        }
+                    }
+                } else {
+                    self.discovered_devices = devices;
+                }
                 self.rebuild_findings_cache();
                 // Clear the receiver synchronously
                 if let Ok(mut guard) = self.event_rx.try_lock() {
@@ -1578,7 +1589,7 @@ impl NetSentinelApp {
                 self.update_filtered_devices();
 
                 // Persist scan to history automatically, then reload history
-                let cidr = self.scan_cidr.clone();
+                let cidr = rescan_cidr.unwrap_or_else(|| self.scan_cidr.clone());
                 let entry = crate::history::ScanHistoryEntry {
                     id: uuid::Uuid::new_v4().to_string(),
                     scan_store_id: Some(scan_id.clone()),
@@ -1679,8 +1690,15 @@ impl NetSentinelApp {
             }
 
             Message::FindingStatusChanged(id, status) => {
-                self.finding_statuses.insert(id, status);
-                Task::none()
+                self.finding_statuses.insert(id.clone(), status);
+                Task::perform(
+                    async move {
+                        crate::commands::set_finding_triage_status(id, status)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::TriageSaved,
+                )
             }
 
             Message::DeviceDetailTabSelected(tab) => {
@@ -1689,12 +1707,100 @@ impl NetSentinelApp {
             }
 
             Message::RescanSelectedHost(ip) => {
+                if self.is_scanning {
+                    self.status_message =
+                        Some("Cannot rescan host while a scan is already running".to_string());
+                    return Task::none();
+                }
+
+                let parsed_ip = match crate::network::sanitize::validate_ip(&ip) {
+                    Ok(addr) => addr,
+                    Err(e) => {
+                        self.status_message = Some(format!("Invalid host IP for rescan: {}", e));
+                        return Task::none();
+                    }
+                };
+                let target_cidr = match parsed_ip {
+                    std::net::IpAddr::V4(v4) => format!("{}/32", v4),
+                    std::net::IpAddr::V6(_) => {
+                        self.status_message = Some(
+                            "Single-host rescan currently supports IPv4 targets only".to_string(),
+                        );
+                        return Task::none();
+                    }
+                };
+
+                let parsed_ports =
+                    crate::network::sanitize::parse_port_expression(&self.scan_ports_str)
+                        .map(|(ports, _)| ports)
+                        .unwrap_or_default();
+                let mut ports = if parsed_ports.is_empty() {
+                    self.settings_profile.scan_config.effective_ports()
+                } else {
+                    parsed_ports
+                };
+                if ports.is_empty() {
+                    ports = crate::network::host_discovery::DEFAULT_PORTS.to_vec();
+                }
+
+                self.is_scanning = true;
+                self.is_paused = false;
+                self.scan_progress = 0.0;
+                self.scan_scanned = 0;
+                self.scan_total = 1;
+                self.scan_current_target = parsed_ip.to_string();
+                self.rescan_target_cidr = Some(target_cidr.clone());
                 self.push_ui_log(
-                    "warn",
-                    "Single-host rescan is not exposed by the current scan command; use CIDR /32 manually.".to_string(),
-                    Some(ip),
+                    "info",
+                    format!("Starting single-host rescan for {}", target_cidr),
+                    Some(parsed_ip.to_string()),
                 );
-                Task::none()
+
+                let (tx, rx) = mpsc::unbounded_channel();
+                self.event_tx = Some(tx.clone());
+                if let Ok(mut guard) = self.event_rx.try_lock() {
+                    *guard = Some(rx);
+                }
+
+                let scan_type = self.scan_type.clone();
+                let state = self.scan_state.clone();
+                let timeout = self.settings_profile.scan_config.timeout_ms;
+                let max_hosts = 1_u32;
+                let max_ports = self.settings_profile.scan_config.max_concurrent_ports as u32;
+                let retry = self.settings_profile.scan_config.retry_count as u8;
+                let discovery_methods = self
+                    .settings_profile
+                    .scan_config
+                    .effective_discovery_methods();
+                let timing_template = self.settings_profile.scan_config.timing_template;
+                let web_audit_profile = self.settings_profile.scan_config.web_audit_profile;
+                let run_active_checks = self.settings_profile.scan_config.run_active_checks;
+
+                Task::perform(
+                    async move {
+                        crate::commands::start_scan(
+                            state,
+                            tx,
+                            target_cidr,
+                            timeout,
+                            true,
+                            ports,
+                            Some(max_hosts),
+                            Some(max_ports),
+                            Some(discovery_methods),
+                            Some(retry),
+                            Some(scan_type),
+                            Some(timing_template),
+                            Some(web_audit_profile),
+                            Some(run_active_checks),
+                            Some(crate::scan_plan::ScanMode::RescanSelected),
+                        )
+                        .await
+                        .map(|r| r.scan_id)
+                        .map_err(|e| e.to_string())
+                    },
+                    Message::ScanStartResult,
+                )
             }
 
             Message::ExportSelectedHost(ip) => {
@@ -1735,24 +1841,102 @@ impl NetSentinelApp {
             }
 
             Message::CopyHostIp(ip) => {
-                self.status_message = Some(format!("Host IP: {}", ip));
-                Task::none()
+                self.status_message = Some(format!("Copied IP to clipboard: {}", ip));
+                iced::clipboard::write(ip)
             }
 
             Message::OpenHostHttp(ip, tls) => {
+                let parsed_ip = match crate::network::sanitize::validate_ip(&ip) {
+                    Ok(addr) => addr,
+                    Err(e) => {
+                        self.status_message = Some(format!("Cannot open host URL: {}", e));
+                        return Task::none();
+                    }
+                };
                 let scheme = if tls { "https" } else { "http" };
-                self.status_message = Some(format!("Open manually: {}://{}", scheme, ip));
+                let host = match parsed_ip {
+                    std::net::IpAddr::V4(v4) => v4.to_string(),
+                    std::net::IpAddr::V6(v6) => format!("[{}]", v6),
+                };
+                let url = format!("{}://{}", scheme, host);
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || open_url_in_browser(&url).map(|()| url))
+                            .await
+                            .map_err(|e| format!("Browser launch task failed: {}", e))?
+                    },
+                    Message::HostUrlOpened,
+                )
+            }
+
+            Message::HostUrlOpened(result) => {
+                match result {
+                    Ok(url) => self.status_message = Some(format!("Opened {}", url)),
+                    Err(e) => {
+                        self.status_message = Some(format!("Failed to open browser: {}", e))
+                    }
+                }
                 Task::none()
             }
 
             Message::ToggleKnownDevice(ip) => {
-                let current = self.known_devices.get(&ip).copied().unwrap_or(false);
-                self.known_devices.insert(ip, !current);
-                Task::none()
+                let next = !self.known_devices.get(&ip).copied().unwrap_or(false);
+                self.known_devices.insert(ip.clone(), next);
+                Task::perform(
+                    async move {
+                        crate::commands::set_host_known_flag(ip, next)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::TriageSaved,
+                )
             }
 
             Message::HostNoteChanged(ip, note) => {
-                self.host_notes.insert(ip, note);
+                self.host_notes.insert(ip.clone(), note.clone());
+                self.note_save_seq = self.note_save_seq.wrapping_add(1);
+                let seq = self.note_save_seq;
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        (ip, note, seq)
+                    },
+                    |(ip, note, seq)| Message::DebouncedSaveHostNote(ip, note, seq),
+                )
+            }
+
+            Message::DebouncedSaveHostNote(ip, note, seq) => {
+                if seq != self.note_save_seq {
+                    return Task::none();
+                }
+                Task::perform(
+                    async move {
+                        crate::commands::set_host_note(ip, note)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::TriageSaved,
+                )
+            }
+
+            Message::TriageLoaded(result) => {
+                match result {
+                    Ok(snapshot) => {
+                        self.finding_statuses = snapshot.finding_statuses;
+                        self.known_devices = snapshot.known_devices;
+                        self.host_notes = snapshot.host_notes;
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("Failed to load triage state: {}", e))
+                    }
+                }
+                Task::none()
+            }
+
+            Message::TriageSaved(result) => {
+                if let Err(e) = result {
+                    self.status_message = Some(format!("Failed to save triage state: {}", e));
+                }
                 Task::none()
             }
 
@@ -1827,6 +2011,7 @@ impl NetSentinelApp {
                     }
                     Err(e) => {
                         self.is_scanning = false;
+                        self.rescan_target_cidr = None;
                         self.status_message = Some(format!("Scan failed to start: {}", e));
                     }
                 }
@@ -1836,6 +2021,7 @@ impl NetSentinelApp {
             Message::ScanStopResult(result) => {
                 self.is_scanning = false;
                 self.is_paused = false;
+                self.rescan_target_cidr = None;
                 if let Ok(mut guard) = self.event_rx.try_lock() {
                     *guard = None;
                 }
@@ -2986,6 +3172,59 @@ fn load_history() -> Task<Message> {
         },
         Message::HistoryLoaded,
     )
+}
+
+/// Load persisted triage state (finding statuses, known devices, host notes).
+fn load_triage_snapshot() -> Task<Message> {
+    Task::perform(
+        async {
+            crate::commands::load_triage_snapshot()
+                .await
+                .map_err(|e| e.to_string())
+        },
+        Message::TriageLoaded,
+    )
+}
+
+/// Launch a validated URL in the operating system's default browser.
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("xdg-open failed: {}", e))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("open failed: {}", e))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("cmd start failed: {}", e))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err(format!("Unsupported platform for opening URL {}", url))
+    }
 }
 
 /// Load baselines
