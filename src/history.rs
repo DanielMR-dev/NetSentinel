@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 use crate::error::ScanError;
 
 /// Maximum number of history entries retained on disk.
-const MAX_HISTORY_ENTRIES: usize = 100;
+pub(crate) const MAX_HISTORY_ENTRIES: usize = 100;
 
 /// A saved scan history entry.
 ///
@@ -97,20 +97,17 @@ impl HistoryStore {
     /// Returns an empty `Vec` if the file does not exist. Entries are
     /// returned sorted by timestamp descending (newest first).
     pub async fn load(&self) -> Result<Vec<ScanHistoryEntry>, ScanError> {
-        if !self.file_path.exists() {
-            debug!("History file does not exist, returning empty list");
-            return Ok(Vec::new());
-        }
-
-        let content = tokio::fs::read_to_string(&self.file_path)
-            .await
-            .map_err(|e| {
-                ScanError::HistoryError(format!(
+        let content = match tokio::fs::read_to_string(&self.file_path).await {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(ScanError::HistoryError(format!(
                     "Failed to read history file '{}': {}",
                     self.file_path.display(),
-                    e
-                ))
-            })?;
+                    error
+                )));
+            }
+        };
 
         if content.trim().is_empty() {
             debug!("History file is empty, returning empty list");

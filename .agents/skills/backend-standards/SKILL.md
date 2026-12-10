@@ -1,9 +1,10 @@
 ---
-name: Backend Standards
+name: backend-standards
 description: Comprehensive coding standards, patterns, and best practices for the NetSentinel backend. This skill defines the non-negotiable rules for Rust safety, Tokio async execution, concurrency, SQLite database storage, and integration with Iced.
-version: 1.0.0
-project: NetSentinel
-context: Rust + Tokio + pnet + Iced Integration
+metadata:
+  version: 1.0.0
+  project: NetSentinel
+  context: Rust + Tokio + pnet + Iced Integration
 ---
 
 # NetSentinel Backend Standards
@@ -281,7 +282,8 @@ src/
   error.rs            # Core error types
   types.rs            # Shared structs
   settings.rs         # Configuration logic
-  history.rs          # Scanning database/persistence
+  scan_store.rs       # SQLite sessions, atomic snapshots, history visibility, and triage
+  history.rs          # Legacy JSON history and shared history entry type
   network/
     mod.rs              # Network operations module
     banner.rs           # Port service banner grabbing

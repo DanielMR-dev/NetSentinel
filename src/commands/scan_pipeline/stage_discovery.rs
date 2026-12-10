@@ -30,11 +30,8 @@ async fn emit_discovery_result(
         DiscoveryTaskResult::Passive(devices) => {
             for device in devices {
                 if let Ok(ip) = device.ip.parse::<IpAddr>() {
-                    if emitted_ips.insert(ip) {
-                        let _ = ctx.event_tx.send(AppEvent::DeviceFound(device.clone()));
-                        if out_tx.send(device).await.is_err() {
-                            return Err(());
-                        }
+                    if emitted_ips.insert(ip) && out_tx.send(device).await.is_err() {
+                        return Err(());
                     }
                 }
             }
@@ -67,7 +64,6 @@ async fn emit_discovery_result(
                         target: Some(ip.to_string()),
                         timestamp: chrono::Utc::now().timestamp(),
                     });
-                    let _ = ctx.event_tx.send(AppEvent::DeviceFound(device.clone()));
                     if out_tx.send(device).await.is_err() {
                         return Err(());
                     }

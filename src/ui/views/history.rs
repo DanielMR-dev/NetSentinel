@@ -41,13 +41,9 @@ pub fn view(app: &NetSentinelApp) -> iced::Element<'_, Message> {
 
     if app.history_entries.is_empty() {
         history_list = history_list.push(
-            container(
-                text("No scan history yet. Completed scans will appear here.")
-                    .color(TEXT_MUTED)
-                    .size(13),
-            )
-            .padding(20)
-            .width(Length::Fill),
+            container(text("No scan history yet.").color(TEXT_MUTED).size(13))
+                .padding(20)
+                .width(Length::Fill),
         );
     } else {
         // Table header
@@ -159,6 +155,14 @@ fn view_expanded_detail<'a>(
     entry: &'a crate::history::ScanHistoryEntry,
 ) -> iced::Element<'a, Message> {
     let mut detail_col = column![].spacing(8);
+
+    if entry.status == "incomplete" {
+        detail_col = detail_col.push(
+            text("This session has no recorded completion. Saved results are available below.")
+                .color(theme::WARNING)
+                .size(11),
+        );
+    }
 
     detail_col = detail_col.push(
         row![

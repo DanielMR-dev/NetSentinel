@@ -6,18 +6,18 @@
 //! to the Iced UI, replacing Tauri's `app_handle.emit(...)` pattern.
 //!
 //! The scan engine is implemented as a bounded, multi-stage pipeline. All
-//! spawned stage tasks are owned by a `JoinSet` supervisor stored in
-//! `SharedScanState` so that `stop_scan` can abort and join them with a
-//! timeout. Concurrency is governed by shared semaphores held in
-//! `SharedScanState`, not by per-scan local semaphores.
+//! producer tasks are owned by a coordinator that lets the storage stage
+//! settle its writes before publishing completion. Concurrency is governed by
+//! shared semaphores held in `SharedScanState`.
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 
-use crate::commands::scan_pipeline::PipelineContext;
+use crate::commands::scan_pipeline::{stage_persist, PipelineContext};
 use crate::error::ScanError;
 use crate::events::AppEvent;
 use crate::network::timing::TimingTemplate;
@@ -26,7 +26,7 @@ use crate::scan_plan::{
     safe_concurrency_defaults, ScanMode, DISCOVERY_CHANNEL_CAPACITY, ENRICH_CHANNEL_CAPACITY,
     FINDING_CHANNEL_CAPACITY, PORT_CHANNEL_CAPACITY, TARGET_CHANNEL_CAPACITY,
 };
-use crate::scan_store::{ScanSession, ScanSessionStatus, ScanStore, StoredScanConfig};
+use crate::scan_store::{ScanSession, ScanStore, StoredScanConfig};
 use crate::state::SharedScanState;
 use crate::types::{Device, ScanResponse, ScanResultsResponse, ScanType};
 
@@ -97,8 +97,9 @@ pub async fn start_scan(
     );
 
     // Helper closure to send log events
-    let send_log = |level: &str, message: &str, target: Option<&str>| {
-        let _ = event_tx.send(AppEvent::ScanLog {
+    let log_tx = event_tx.clone();
+    let send_log = move |level: &str, message: &str, target: Option<&str>| {
+        let _ = log_tx.send(AppEvent::ScanLog {
             level: level.to_string(),
             message: message.to_string(),
             target: target.map(|s| s.to_string()),
@@ -106,67 +107,11 @@ pub async fn start_scan(
         });
     };
 
-    // Verify privileges for raw scan types before starting.
-    let requires_raw_socket = matches!(
-        effective_scan_type,
-        ScanType::Syn
-            | ScanType::Fin
-            | ScanType::Xmas
-            | ScanType::Null
-            | ScanType::Udp
-            | ScanType::Sctp
-    );
-
-    if requires_raw_socket {
-        let priv_status =
-            tokio::task::spawn_blocking(crate::network::privileges::check_system_privileges)
-                .await
-                .map_err(|e| ScanError::Internal(format!("Privilege check task failed: {}", e)))?;
-
-        match effective_scan_type {
-            ScanType::Syn | ScanType::Fin | ScanType::Xmas | ScanType::Null => {
-                if !priv_status.syn_scan_available && !priv_status.fin_xmas_null_available {
-                    send_log(
-                        "warn",
-                        &format!(
-                            "Insufficient privileges for {} scan (requires root/Administrator/CAP_NET_RAW). Downgrading to TCP Connect scan.",
-                            effective_scan_type
-                        ),
-                        None,
-                    );
-                    effective_scan_type = ScanType::Connect;
-                }
-            }
-            ScanType::Udp => {
-                if !priv_status.udp_scan_available {
-                    send_log(
-                        "warn",
-                        "Insufficient privileges for raw UDP scan (requires root/Administrator/CAP_NET_RAW). Falling back to UDP connect/basic scan for all hosts.",
-                        None,
-                    );
-                }
-            }
-            ScanType::Sctp => {
-                if !priv_status.sctp_scan_available {
-                    send_log(
-                        "error",
-                        "SCTP INIT scan requires root/Administrator/CAP_NET_RAW privileges.",
-                        None,
-                    );
-                    return Err(ScanError::ElevatedPrivilegesRequired(
-                        "SCTP INIT scan requires elevated privileges".to_string(),
-                    ));
-                }
-            }
-            ScanType::Connect => {}
-        }
-    }
-
     send_log("info", &format!("Validating CIDR: {}", cidr), None);
 
     // Validate CIDR
     let network = cidr::validate_cidr(&cidr)?;
-    let total_hosts = network.size() as u32;
+    let total_hosts = network.size();
 
     send_log(
         "info",
@@ -175,102 +120,141 @@ pub async fn start_scan(
     );
 
     // Reserve scan ownership before any await that could let another caller start.
-    if !state.try_start_running() {
-        send_log("error", "Scan already in progress", None);
-        return Err(ScanError::AlreadyRunning);
-    }
-    state.reset_for_new_scan().await;
-    state.set_total_hosts(total_hosts);
+    let (cancel_rx, completion_tx) = state.begin_scan().await?;
+    let (started_tx, started_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let started_at = Instant::now();
+        // Resolve settings parameters
+        let (safe_hosts, safe_ports) =
+            safe_concurrency_defaults(total_hosts as usize, effective_ports.len());
+        let effective_max_concurrent = max_concurrent_hosts
+            .map(|value| value as usize)
+            .unwrap_or(safe_hosts)
+            .min(safe_hosts);
+        let effective_max_concurrent_ports = max_concurrent_ports
+            .map(|value| value as usize)
+            .unwrap_or(safe_ports)
+            .min(safe_ports);
+        let methods = discovery_methods
+            .unwrap_or_else(|| vec!["arp".into(), "tcp_probe".into(), "icmp".into()]);
+        let effective_retry_count = retry_count.unwrap_or(0);
+        let scan_id = uuid::Uuid::new_v4().to_string();
+        let setup_result = async {
+            if *cancel_rx.borrow() || started_tx.is_closed() {
+                return Err(ScanError::Cancelled);
+            }
 
-    // Resolve settings parameters
-    let (safe_hosts, safe_ports) = safe_concurrency_defaults(total_hosts as usize, effective_ports.len());
-    let effective_max_concurrent = max_concurrent_hosts
-        .map(|value| value as usize)
-        .unwrap_or(safe_hosts)
-        .min(safe_hosts);
-    let effective_max_concurrent_ports = max_concurrent_ports
-        .map(|value| value as usize)
-        .unwrap_or(safe_ports)
-        .min(safe_ports);
-    let methods =
-        discovery_methods.unwrap_or_else(|| vec!["arp".into(), "tcp_probe".into(), "icmp".into()]);
-    let effective_retry_count = retry_count.unwrap_or(0);
-    let scan_id = uuid::Uuid::new_v4().to_string();
-    state.set_current_scan_id(Some(scan_id.clone())).await;
+            // Verify privileges for raw scan types before starting.
+            let requires_raw_socket = matches!(
+                effective_scan_type,
+                ScanType::Syn
+                    | ScanType::Fin
+                    | ScanType::Xmas
+                    | ScanType::Null
+                    | ScanType::Udp
+                    | ScanType::Sctp
+            );
 
-    // Configure the shared semaphores from the active profile.
-    state
-        .configure_semaphores(effective_max_concurrent, effective_max_concurrent_ports)
-        .await;
+            if requires_raw_socket {
+                let priv_status =
+                    tokio::task::spawn_blocking(crate::network::privileges::check_system_privileges)
+                        .await
+                        .map_err(|e| ScanError::Internal(format!("Privilege check task failed: {}", e)))?;
 
-    // Setup Watch channels for lifecycle
-    let (pause_tx, pause_rx) = tokio::sync::watch::channel(false);
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+                match effective_scan_type {
+                    ScanType::Syn | ScanType::Fin | ScanType::Xmas | ScanType::Null => {
+                        if !priv_status.syn_scan_available && !priv_status.fin_xmas_null_available {
+                            send_log(
+                                "warn",
+                                &format!(
+                                    "Insufficient privileges for {} scan (requires root/Administrator/CAP_NET_RAW). Downgrading to TCP Connect scan.",
+                                    effective_scan_type
+                                ),
+                                None,
+                            );
+                            effective_scan_type = ScanType::Connect;
+                        }
+                    }
+                    ScanType::Udp => {
+                        if !priv_status.udp_scan_available {
+                            send_log(
+                                "warn",
+                                "Insufficient privileges for raw UDP scan (requires root/Administrator/CAP_NET_RAW). Falling back to UDP connect/basic scan for all hosts.",
+                                None,
+                            );
+                        }
+                    }
+                    ScanType::Sctp => {
+                        if !priv_status.sctp_scan_available {
+                            send_log(
+                                "error",
+                                "SCTP INIT scan requires root/Administrator/CAP_NET_RAW privileges.",
+                                None,
+                            );
+                            return Err(ScanError::ElevatedPrivilegesRequired(
+                                "SCTP INIT scan requires elevated privileges".to_string(),
+                            ));
+                        }
+                    }
+                    ScanType::Connect => {}
+                }
+            }
 
-    // Register cancellation oneshot with state and bridge to watch channel
-    let (cancel_state_tx, cancel_state_rx) = tokio::sync::oneshot::channel();
-    state.set_cancel_tx(cancel_state_tx).await;
+            if *cancel_rx.borrow() || started_tx.is_closed() {
+                return Err(ScanError::Cancelled);
+            }
 
-    let config_dir = match crate::commands::settings::get_config_dir() {
-        Ok(config_dir) => config_dir,
-        Err(e) => {
-            state.set_running(false);
-            state.set_current_scan_id(None).await;
-            return Err(e);
+            let config_dir = crate::commands::settings::get_config_dir()?;
+            let scan_store = ScanStore::new(config_dir);
+            state.reset_for_new_scan().await;
+            state.set_total_hosts(total_hosts);
+            state.set_current_scan_id(Some(scan_id.clone())).await;
+            state
+                .configure_semaphores(effective_max_concurrent, effective_max_concurrent_ports)
+                .await;
+
+            scan_store
+                .create_history_session(ScanSession {
+                    id: scan_id.clone(),
+                    cidr: cidr.clone(),
+                    total_hosts,
+                    started_at: chrono::Utc::now().timestamp(),
+                    config: StoredScanConfig {
+                        timeout_ms,
+                        scan_ports: enable_port_scan,
+                        ports: effective_ports.clone(),
+                        max_concurrent_hosts,
+                        max_concurrent_ports,
+                        discovery_methods: Some(methods.clone()),
+                        retry_count,
+                        scan_type: scan_type_label(&effective_scan_type).to_string(),
+                        timing_template: Some(format!("{:?}", effective_timing)),
+                        web_audit_enabled: web_audit_profile.is_some(),
+                        active_checks_enabled: run_active_checks.unwrap_or(false),
+                    },
+                })
+                .await?;
+
+            Ok(scan_store)
         }
-    };
-    let scan_store = ScanStore::new(config_dir);
-    if let Err(e) = scan_store.initialize().await {
-        state.set_running(false);
-        state.set_current_scan_id(None).await;
-        return Err(e);
-    }
-    if state.is_cancel_requested() || !state.is_running() {
-        state.set_running(false);
-        state.set_current_scan_id(None).await;
-        return Err(ScanError::Cancelled);
-    }
-    if let Err(e) = scan_store
-        .create_scan_session(ScanSession {
-            id: scan_id.clone(),
-            cidr: cidr.clone(),
-            total_hosts,
-            started_at: chrono::Utc::now().timestamp(),
-            config: StoredScanConfig {
-                timeout_ms,
-                scan_ports: enable_port_scan,
-                ports: effective_ports.clone(),
-                max_concurrent_hosts,
-                max_concurrent_ports,
-                discovery_methods: Some(methods.clone()),
-                retry_count,
-                scan_type: scan_type_label(&effective_scan_type).to_string(),
-                timing_template: Some(format!("{:?}", effective_timing)),
-                web_audit_enabled: web_audit_profile.is_some(),
-                active_checks_enabled: run_active_checks.unwrap_or(false),
-            },
-        })
-        .await
-    {
-        state.set_running(false);
-        state.set_current_scan_id(None).await;
-        return Err(e);
-    }
-    if state.is_cancel_requested() || !state.is_running() {
-        let _ = scan_store
-            .complete_scan_session(
-                scan_id.clone(),
-                ScanSessionStatus::Cancelled,
-                Some(0),
-                Some("Scan cancelled before execution".to_string()),
-            )
-            .await;
-        state.set_running(false);
-        state.set_current_scan_id(None).await;
-        return Err(ScanError::Cancelled);
-    }
+        .await;
+        let scan_store = match setup_result {
+            Ok(store) => store,
+            Err(error) => {
+                state.finish_scan().await;
+                let completion = if matches!(error, ScanError::Cancelled) {
+                    Ok(())
+                } else {
+                    Err(error.clone())
+                };
+                completion_tx.send_replace(Some(completion));
+                let _ = started_tx.send(Err(error));
+                return;
+            }
+        };
 
-    send_log(
+        let (pause_tx, pause_rx) = watch::channel(state.is_paused());
+        send_log(
         "info",
         &format!(
             "Scan started (mode: {}, methods: {:?}, max_hosts: {}, max_ports: {}, retries: {}, type: {:?}, timing: {:?})",
@@ -279,196 +263,179 @@ pub async fn start_scan(
         None,
     );
 
-    // Create the pipeline supervisor. All spawned stage tasks are owned by this
-    // `JoinSet` so `stop_scan` can abort and join them.
-    let mut pipeline = tokio::task::JoinSet::new();
+        // Clone the shared semaphores into the pipeline context.
+        let (host_sem, port_sem, raw_sem, enrich_sem) = {
+            let semaphores = state.semaphores.lock().await;
+            (
+                semaphores.host_semaphore.clone(),
+                semaphores.port_semaphore.clone(),
+                semaphores.raw_socket_semaphore.clone(),
+                semaphores.enrichment_semaphore.clone(),
+            )
+        };
 
-    // Bridge state pause status to watch channel
-    let state_pause = state.clone();
-    pipeline.spawn(async move {
-        let mut last_paused = false;
-        while state_pause.is_running() {
-            let current_paused = state_pause.is_paused();
-            if current_paused != last_paused {
-                let _ = pause_tx.send(current_paused);
-                last_paused = current_paused;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // Create PipelineContext
+        let ctx = Arc::new(PipelineContext {
+            state,
+            scan_store,
+            scan_id: scan_id.clone(),
+            event_tx,
+            timeout_ms,
+            host_semaphore: host_sem,
+            port_semaphore: port_sem,
+            raw_socket_semaphore: raw_sem,
+            enrichment_semaphore: enrich_sem,
+            pause_rx,
+            cancel_rx,
+        });
+
+        // Connect stages via bounded channels
+        let (target_tx, target_rx) = mpsc::channel(TARGET_CHANNEL_CAPACITY);
+        let (discovery_tx, discovery_rx) = mpsc::channel(DISCOVERY_CHANNEL_CAPACITY);
+        let (port_tx, port_rx) = mpsc::channel(PORT_CHANNEL_CAPACITY);
+        let (enrich_tx, enrich_rx) = mpsc::channel(ENRICH_CHANNEL_CAPACITY);
+        let (finding_tx, finding_rx) = mpsc::channel(FINDING_CHANNEL_CAPACITY);
+
+        let started = started_tx.send(Ok(ScanResponse {
+            scan_id,
+            status: "started".to_string(),
+            scan_type: effective_scan_type.clone(),
+        }));
+        if started.is_err() {
+            let _ = ctx.state.request_stop().await;
         }
-    });
 
-    // Bridge state cancellation oneshot to watch channel
-    let cancel_tx_clone = cancel_tx.clone();
-    pipeline.spawn(async move {
-        let _ = cancel_state_rx.await;
-        let _ = cancel_tx_clone.send(true);
-    });
+        let mut producers = JoinSet::new();
+        let pause_bridge = tokio::spawn(bridge_pause_state(ctx.state.clone(), pause_tx));
 
-    // Clone the shared semaphores into the pipeline context.
-    let (host_sem, port_sem, raw_sem, enrich_sem) = {
-        let semaphores = state.semaphores.lock().await;
-        (
-            semaphores.host_semaphore.clone(),
-            semaphores.port_semaphore.clone(),
-            semaphores.raw_socket_semaphore.clone(),
-            semaphores.enrichment_semaphore.clone(),
-        )
-    };
-
-    // Create PipelineContext
-    let ctx = Arc::new(PipelineContext {
-        state: state.clone(),
-        scan_store: scan_store.clone(),
-        scan_id: scan_id.clone(),
-        event_tx: event_tx.clone(),
-        timeout_ms,
-        host_semaphore: host_sem,
-        port_semaphore: port_sem,
-        raw_socket_semaphore: raw_sem,
-        enrichment_semaphore: enrich_sem,
-        pause_rx,
-        cancel_rx,
-    });
-
-    // Connect stages via bounded channels
-    let (target_tx, target_rx) = mpsc::channel(TARGET_CHANNEL_CAPACITY);
-    let (discovery_tx, discovery_rx) = mpsc::channel(DISCOVERY_CHANNEL_CAPACITY);
-    let (port_tx, port_rx) = mpsc::channel(PORT_CHANNEL_CAPACITY);
-    let (enrich_tx, enrich_rx) = mpsc::channel(ENRICH_CHANNEL_CAPACITY);
-    let (finding_tx, finding_rx) = mpsc::channel(FINDING_CHANNEL_CAPACITY);
-
-    // Spawn Stage 1: Target Stream
-    let ctx_c1 = ctx.clone();
-    let cidr_c = cidr.clone();
-    pipeline.spawn(async move {
-        if let Err(e) =
-            crate::commands::scan_pipeline::stage_target_stream(ctx_c1, cidr_c, target_tx).await
-        {
-            if !matches!(e, ScanError::Cancelled) {
-                tracing::error!("Stage 1 (Target Stream) failed: {}", e);
-            }
+        if !*ctx.cancel_rx.borrow() {
+            producers.spawn(crate::commands::scan_pipeline::stage_target_stream(
+                ctx.clone(),
+                cidr.clone(),
+                target_tx,
+            ));
+            producers.spawn(crate::commands::scan_pipeline::stage_host_discovery(
+                ctx.clone(),
+                cidr,
+                methods,
+                effective_retry_count,
+                skip_liveness_probe,
+                target_rx,
+                discovery_tx,
+            ));
+            producers.spawn(crate::commands::scan_pipeline::stage_port_scan(
+                ctx.clone(),
+                effective_ports,
+                effective_scan_type,
+                effective_timing,
+                discovery_rx,
+                port_tx,
+            ));
+            producers.spawn(crate::commands::scan_pipeline::stage_enrichment(
+                ctx.clone(),
+                enable_enrichment,
+                web_audit_profile.filter(|_| enable_enrichment),
+                enable_enrichment && run_active_checks.unwrap_or(false),
+                port_rx,
+                enrich_tx,
+            ));
+            producers.spawn(crate::commands::scan_pipeline::stage_finding_gen(
+                ctx.clone(),
+                enable_findings,
+                enrich_rx,
+                finding_tx,
+            ));
         }
+
+        let result = persist_pipeline(ctx.clone(), total_hosts, finding_rx, producers).await;
+        pause_bridge.abort();
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        let (event, completion) =
+            stage_persist::complete_persistence(&ctx, total_hosts, duration_ms, result).await;
+        ctx.state.finish_scan().await;
+        let _ = ctx.event_tx.send(event);
+        completion_tx.send_replace(Some(completion));
     });
 
-    // Spawn Stage 2: Host Discovery
-    let ctx_c2 = ctx.clone();
-    let cidr_c2 = cidr.clone();
-    let methods_c = methods.clone();
-    let retry_count_c = effective_retry_count;
-    pipeline.spawn(async move {
-        if let Err(e) = crate::commands::scan_pipeline::stage_host_discovery(
-            ctx_c2,
-            cidr_c2,
-            methods_c,
-            retry_count_c,
-            skip_liveness_probe,
-            target_rx,
-            discovery_tx,
-        )
+    started_rx
         .await
-        {
-            if !matches!(e, ScanError::Cancelled) {
-                tracing::error!("Stage 2 (Host Discovery) failed: {}", e);
-            }
-        }
-    });
-
-    // Spawn Stage 3: Port Scan
-    let ctx_c3 = ctx.clone();
-    let ports_c = effective_ports;
-    let scan_type_c = effective_scan_type.clone();
-    let timing_template_c = effective_timing;
-    pipeline.spawn(async move {
-        if let Err(e) = crate::commands::scan_pipeline::stage_port_scan(
-            ctx_c3,
-            ports_c,
-            scan_type_c,
-            timing_template_c,
-            discovery_rx,
-            port_tx,
-        )
-        .await
-        {
-            if !matches!(e, ScanError::Cancelled) {
-                tracing::error!("Stage 3 (Port Scan) failed: {}", e);
-            }
-        }
-    });
-
-    // Spawn Stage 4: Enrichment
-    let ctx_c4 = ctx.clone();
-    let web_profile_c = if enable_enrichment {
-        web_audit_profile.clone()
-    } else {
-        None
-    };
-    let run_active_c = enable_enrichment && run_active_checks.unwrap_or(false);
-    pipeline.spawn(async move {
-        if let Err(e) = crate::commands::scan_pipeline::stage_enrichment(
-            ctx_c4,
-            enable_enrichment,
-            web_profile_c,
-            run_active_c,
-            port_rx,
-            enrich_tx,
-        )
-        .await
-        {
-            if !matches!(e, ScanError::Cancelled) {
-                tracing::error!("Stage 4 (Enrichment) failed: {}", e);
-            }
-        }
-    });
-
-    // Spawn Stage 5: Finding Generation
-    let ctx_c5 = ctx.clone();
-    pipeline.spawn(async move {
-        if let Err(e) = crate::commands::scan_pipeline::stage_finding_gen(
-            ctx_c5,
-            enable_findings,
-            enrich_rx,
-            finding_tx,
-        )
-        .await
-        {
-            if !matches!(e, ScanError::Cancelled) {
-                tracing::error!("Stage 5 (Finding Gen) failed: {}", e);
-            }
-        }
-    });
-
-    // Spawn Stage 6: Persistence & UI Events
-    let ctx_c6 = ctx.clone();
-    pipeline.spawn(async move {
-        if let Err(e) =
-            crate::commands::scan_pipeline::stage_persistence_ui(ctx_c6, total_hosts, finding_rx)
-                .await
-        {
-            if !matches!(e, ScanError::Cancelled) {
-                tracing::error!("Stage 6 (Persistence & UI) failed: {}", e);
-            }
-        }
-    });
-
-    // Register the supervisor with shared state so `stop_scan` can take ownership.
-    state.set_pipeline(pipeline).await;
-
-    Ok(ScanResponse {
-        scan_id,
-        status: "started".to_string(),
-        scan_type: effective_scan_type,
-    })
+        .map_err(|_| ScanError::Internal("Scan ended during startup".to_string()))?
 }
 
-/// Stop an ongoing scan.
-///
-/// Signals cancellation, then takes ownership of the pipeline supervisor and
-/// aborts all spawned stage tasks. Waits up to 5 seconds for tasks to finish;
-/// any remaining tasks are aborted when the supervisor is dropped.
+async fn bridge_pause_state(state: Arc<SharedScanState>, pause_tx: watch::Sender<bool>) {
+    let mut last_paused = *pause_tx.borrow();
+    loop {
+        let paused = state.is_paused();
+        if paused != last_paused {
+            pause_tx.send_replace(paused);
+            last_paused = paused;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn persist_pipeline(
+    ctx: Arc<PipelineContext>,
+    total_hosts: u32,
+    finding_rx: mpsc::Receiver<(Device, Vec<crate::network::cve::CveMatch>)>,
+    mut producers: JoinSet<Result<(), ScanError>>,
+) -> Result<(), ScanError> {
+    let persistence = stage_persist::stage_persistence_ui(ctx.clone(), total_hosts, finding_rx);
+    tokio::pin!(persistence);
+    let mut cancel_rx = ctx.cancel_rx.clone();
+    let mut persistence_done = false;
+
+    let result = loop {
+        if persistence_done && producers.is_empty() {
+            break Ok(());
+        }
+
+        tokio::select! {
+            () = async { let _ = cancel_rx.wait_for(|cancelled| *cancelled).await; } => {
+                producers.abort_all();
+                break if persistence_done {
+                    Err(ScanError::Cancelled)
+                } else {
+                    persistence.await.and(Err(ScanError::Cancelled))
+                };
+            },
+            result = &mut persistence, if !persistence_done => match result {
+                Ok(()) => persistence_done = true,
+                Err(error) => break Err(error),
+            },
+            joined = producers.join_next(), if !producers.is_empty() => {
+                let error = match joined {
+                    Some(Ok(Err(error))) => error,
+                    Some(Err(error)) => ScanError::Internal(format!("Scan stage failed: {}", error)),
+                    _ => continue,
+                };
+                // Wake the persistence stage if paused. Always let an active SQLite
+                // transaction settle before closing the session.
+                let _ = ctx.state.request_stop().await;
+                producers.abort_all();
+                if !persistence_done {
+                    if let Err(persistence_error) = persistence.await {
+                        if persistence_error != ScanError::Cancelled {
+                            break Err(persistence_error);
+                        }
+                    }
+                }
+                break Err(error);
+            },
+        }
+    };
+
+    producers.abort_all();
+    while producers.join_next().await.is_some() {}
+    result
+}
+
+/// Request cancellation and wait for the scan coordinator to settle persistence.
 pub async fn stop_scan(
     state: Arc<SharedScanState>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
 ) -> Result<(), ScanError> {
+    let mut completion = state.request_stop().await?;
     let _ = event_tx.send(AppEvent::ScanLog {
         level: "info".to_string(),
         message: "Stop scan requested".to_string(),
@@ -476,53 +443,12 @@ pub async fn stop_scan(
         timestamp: chrono::Utc::now().timestamp(),
     });
 
-    if !state.is_running() {
-        let _ = event_tx.send(AppEvent::ScanLog {
-            level: "warn".to_string(),
-            message: "No scan running to stop".to_string(),
-            target: None,
-            timestamp: chrono::Utc::now().timestamp(),
-        });
-        return Err(ScanError::NotRunning);
-    }
-
-    state.set_cancelled().await;
-
-    // Take ownership of the pipeline supervisor and shut it down.
-    if let Some(mut pipeline) = state.take_pipeline().await {
-        pipeline.abort_all();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(_) = pipeline.join_next().await {}
-        })
-        .await;
-        // Dropping `pipeline` aborts any stragglers.
-    }
-
-    let scan_id = state.current_scan_id().await.unwrap_or_default();
-    if !scan_id.is_empty() {
-        let config_dir = crate::commands::settings::get_config_dir()?;
-        let scan_store = ScanStore::new(config_dir);
-        let _ = scan_store
-            .complete_scan_session(
-                scan_id,
-                ScanSessionStatus::Cancelled,
-                None,
-                Some("Scan stopped by user".to_string()),
-            )
-            .await;
-    }
-
-    state.set_running(false);
-    state.set_current_scan_id(None).await;
-
-    let _ = event_tx.send(AppEvent::ScanLog {
-        level: "info".to_string(),
-        message: "Scan stopped".to_string(),
-        target: None,
-        timestamp: chrono::Utc::now().timestamp(),
-    });
-
-    Ok(())
+    let result = completion
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| ScanError::Internal("Scan ended before reporting completion".to_string()))?
+        .clone();
+    result.unwrap_or_else(|| Err(ScanError::Internal("Missing scan completion".to_string())))
 }
 
 /// Pause an ongoing scan.
@@ -641,5 +567,191 @@ fn scan_type_label(scan_type: &ScanType) -> &'static str {
         ScanType::Null => "null",
         ScanType::Udp => "udp",
         ScanType::Sctp => "sctp",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::cve::CveMatch;
+    use crate::scan_store::ScanSessionStatus;
+    use crate::state::scan_state::ScanCompletion;
+
+    async fn persistence_fixture(
+        path: &std::path::Path,
+    ) -> (
+        Arc<PipelineContext>,
+        mpsc::UnboundedReceiver<AppEvent>,
+        watch::Sender<bool>,
+        watch::Sender<ScanCompletion>,
+    ) {
+        let state = Arc::new(SharedScanState::new());
+        let (cancel_rx, completion_tx) = state.begin_scan().await.expect("reserve session");
+        let (pause_tx, pause_rx) = watch::channel(true);
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let scan_store = ScanStore::new(path.to_path_buf());
+        let scan_id = "persistence-test".to_string();
+        scan_store
+            .create_history_session(ScanSession {
+                id: scan_id.clone(),
+                cidr: "192.0.2.0/30".to_string(),
+                total_hosts: 4,
+                config: StoredScanConfig::default(),
+                started_at: 1,
+            })
+            .await
+            .expect("create session");
+        let (host_semaphore, port_semaphore, raw_socket_semaphore, enrichment_semaphore) = {
+            let semaphores = state.semaphores.lock().await;
+            (
+                semaphores.host_semaphore.clone(),
+                semaphores.port_semaphore.clone(),
+                semaphores.raw_socket_semaphore.clone(),
+                semaphores.enrichment_semaphore.clone(),
+            )
+        };
+        let ctx = Arc::new(PipelineContext {
+            state,
+            scan_store,
+            scan_id,
+            event_tx,
+            timeout_ms: 100,
+            host_semaphore,
+            port_semaphore,
+            raw_socket_semaphore,
+            enrichment_semaphore,
+            pause_rx,
+            cancel_rx,
+        });
+        (ctx, event_rx, pause_tx, completion_tx)
+    }
+
+    #[tokio::test]
+    async fn concurrent_stop_requests_wait_for_paused_session_to_be_saved() {
+        let directory = tempfile::tempdir().expect("temporary scan store");
+        let (ctx, mut events, pause_tx, completion_tx) =
+            persistence_fixture(directory.path()).await;
+        let (device_tx, device_rx) = mpsc::channel::<(Device, Vec<CveMatch>)>(2);
+        pause_tx.send_replace(false);
+        ctx.state.increment_scanned();
+        device_tx
+            .send((Device::new("192.0.2.1".to_string()), Vec::new()))
+            .await
+            .expect("send first device");
+
+        let coordinator = tokio::spawn({
+            let ctx = ctx.clone();
+            async move {
+                let result = persist_pipeline(ctx.clone(), 4, device_rx, JoinSet::new()).await;
+                let (event, completion) =
+                    stage_persist::complete_persistence(&ctx, 4, 20, result).await;
+                ctx.state.finish_scan().await;
+                let _ = ctx.event_tx.send(event);
+                completion_tx.send_replace(Some(completion));
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event, AppEvent::DeviceFound(_)) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("first device committed");
+
+        pause_tx.send_replace(true);
+        device_tx
+            .send((Device::new("192.0.2.2".to_string()), Vec::new()))
+            .await
+            .expect("send paused device");
+        let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                stop_scan(ctx.state.clone(), ctx.event_tx.clone()),
+                stop_scan(ctx.state.clone(), ctx.event_tx.clone()),
+            )
+        })
+        .await
+        .expect("stop completes while paused");
+        first.expect("first stop");
+        second.expect("second stop");
+        coordinator.await.expect("coordinator");
+
+        let sessions = ScanStore::new(directory.path().to_path_buf())
+            .list_history_sessions(10)
+            .await
+            .expect("reopen history");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].status, ScanSessionStatus::Cancelled);
+        assert_eq!(sessions[0].scanned_hosts, 1);
+        assert_eq!(sessions[0].device_count, 1);
+
+        let mut completions = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AppEvent::ScanComplete {
+                status,
+                device_count,
+                ..
+            } = event
+            {
+                completions.push((status, device_count));
+            }
+        }
+        assert_eq!(completions, vec![("cancelled".to_string(), 1)]);
+        assert!(!ctx.state.is_running());
+    }
+
+    #[tokio::test]
+    async fn incomplete_target_count_is_saved_as_an_error() {
+        let directory = tempfile::tempdir().expect("temporary scan store");
+        let (ctx, _, _, _) = persistence_fixture(directory.path()).await;
+        ctx.state.increment_scanned();
+
+        let (event, finalized) = stage_persist::complete_persistence(&ctx, 4, 10, Ok(())).await;
+        finalized.expect("save terminal status");
+        assert!(matches!(
+            event,
+            AppEvent::ScanComplete { status, error_message: Some(message), .. }
+                if status == "error" && message.contains("1 of 4")
+        ));
+        let sessions = ctx
+            .scan_store
+            .list_history_sessions(10)
+            .await
+            .expect("read session");
+        assert_eq!(sessions[0].status, ScanSessionStatus::Error);
+        assert_eq!(sessions[0].scanned_hosts, 1);
+    }
+
+    #[tokio::test]
+    async fn finalization_failure_is_visible_without_claiming_completion() {
+        let directory = tempfile::tempdir().expect("temporary scan store");
+        let (ctx, _, _, _) = persistence_fixture(directory.path()).await;
+        {
+            let connection = rusqlite::Connection::open(directory.path().join("scan_results.db"))
+                .expect("open scan store for fault injection");
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON scan_sessions
+                     BEGIN SELECT RAISE(ABORT, 'test finalization failure'); END;",
+                )
+                .expect("force terminal write failure");
+        }
+
+        let (event, finalized) = stage_persist::complete_persistence(&ctx, 4, 10, Ok(())).await;
+        assert!(finalized.is_err());
+        assert!(matches!(
+            event,
+            AppEvent::ScanComplete { status, device_count: 0, error_message: Some(message), .. }
+                if status == "error" && message.contains("test finalization failure")
+        ));
+        let sessions = ctx
+            .scan_store
+            .list_history_sessions(10)
+            .await
+            .expect("read session");
+        assert_eq!(sessions[0].status, ScanSessionStatus::Running);
+        assert_eq!(sessions[0].completed_at, None);
     }
 }

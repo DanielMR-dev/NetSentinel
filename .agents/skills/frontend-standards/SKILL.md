@@ -1,9 +1,10 @@
 ---
-name: Frontend Standards
+name: frontend-standards
 description: Comprehensive coding standards, patterns, and best practices for the NetSentinel frontend. This skill defines the non-negotiable rules for Rust Iced GUI development, state management, asynchronous layout updates, themes, and Elm architecture.
-version: 1.0.0
-project: NetSentinel
-context: Rust + Iced + Tokio + Elm Architecture
+metadata:
+  version: 1.0.0
+  project: NetSentinel
+  context: Rust + Iced + Tokio + Elm Architecture
 ---
 
 # NetSentinel Frontend Standards (Iced)
@@ -68,36 +69,36 @@ pub enum Message {
 }
 ```
 
-### 1.3 Update (State Mutation & Commands)
+### 1.3 Update (State Mutation & Tasks)
 
-The `update` function handles state changes and returns `Command<Message>` to execute asynchronous side effects.
+The `update` function handles state changes and returns `Task<Message>` to execute asynchronous side effects.
 
 * **Purity:** Keep the state transitions fast and direct.
-* **Side Effects:** Never execute blocking network requests or database queries directly within `update`. Delegate them using `Command::perform` or `Subscription`.
+* **Side Effects:** Never execute blocking network requests or database queries directly within `update`. Delegate them using `Task::perform` or `Subscription`.
 
 ```rust
-pub fn update(&mut self, message: Message) -> Command<Message> {
+pub fn update(&mut self, message: Message) -> Task<Message> {
     match message {
         Message::NavigateTo(page) => {
             self.current_page = page;
-            Command::none()
+            Task::none()
         }
         Message::StartScanRequested => {
             self.scan_state.is_scanning = true;
             self.scan_state.progress = 0.0;
             self.scan_state.discovered_devices.clear();
             
-            // Perform asynchronous scan via Command
-            Command::perform(
+            // Perform asynchronous scan via Task
+            Task::perform(
                 run_network_scan(self.scan_state.cidr.clone()),
                 Message::ScanFinished
             )
         }
         Message::DeviceDiscovered(device) => {
             self.scan_state.discovered_devices.push(device);
-            Command::none()
+            Task::none()
         }
-        _ => Command::none()
+        _ => Task::none()
     }
 }
 ```
@@ -113,16 +114,16 @@ The `view` function describes how the state is rendered. It must remain a pure f
 
 ## 2. Asynchronous GUI Execution
 
-Because network scanning is highly concurrent and involves heavy network I/O, the UI must never block. All asynchronous tasks are handled via Iced's `Command` and `Subscription` systems.
+Because network scanning is highly concurrent and involves heavy network I/O, the UI must never block. All asynchronous tasks are handled via Iced's `Task` and `Subscription` systems.
 
-### 2.1 Command Execution
+### 2.1 Task Execution
 
-For one-off asynchronous actions (like writing a configuration profile or querying a single host), use `Command::perform`.
+For one-off asynchronous actions (like writing a configuration profile or querying a single host), use `Task::perform`.
 
 ```rust
 // GOOD — Spawning a background task with future resolution
-fn save_settings(settings: Settings) -> Command<Message> {
-    Command::perform(
+fn save_settings(settings: Settings) -> Task<Message> {
+    Task::perform(
         async move {
             backend::save_config(settings).await
         },
@@ -133,47 +134,9 @@ fn save_settings(settings: Settings) -> Command<Message> {
 
 ### 2.2 Subscription (Streaming Progress)
 
-For long-running tasks that stream multiple updates over time (like a full subnet scan emitting devices as they are found), use `iced::subscription`.
+Use `Subscription::run_with_id` with `iced::stream::channel` for long-running event streams. In `src/ui/mod.rs`, the scan subscription takes the existing receiver, batches device and finding events, and finishes after delivering the terminal message. The scan starts from an explicit UI action handled by `update`.
 
-```rust
-use iced::subscription::{self, Subscription};
-
-pub fn subscription(&self) -> Subscription<Message> {
-    if self.scan_state.is_scanning {
-        // Subscribe to a tokio-based receiver channel mapping incoming events to messages
-        subscription::channel(
-            std::any::TypeId::of::<ScanUiState>(),
-            100,
-            |mut output| async move {
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                
-                // Spawn backend scan engine, passing the sender
-                tokio::spawn(async move {
-                    backend::scanner::run_subnet_scan("192.168.1.0/24", tx).await;
-                });
-                
-                // Stream updates to the GUI event loop
-                while let Some(event) = rx.recv().await {
-                    match event {
-                        backend::ScanEvent::DeviceFound(device) => {
-                            let _ = output.send(Message::DeviceDiscovered(device)).await;
-                        }
-                        backend::ScanEvent::Progress(p) => {
-                            let _ = output.send(Message::ScanProgressReceived(p)).await;
-                        }
-                        backend::ScanEvent::Finished(res) => {
-                            let _ = output.send(Message::ScanFinished(res)).await;
-                            break;
-                        }
-                    }
-                }
-            }
-        )
-    } else {
-        Subscription::none()
-    }
-}
-```
+Correlate asynchronous history responses with the selection that requested them. Discard a device page or detail response if the selected entry or device has changed.
 
 ---
 
@@ -201,7 +164,7 @@ pub fn view(&self) -> Element<Message> {
         button("Scan").on_press(Message::StartScanRequested)
     ]
     .spacing(10)
-    .align_items(Alignment::Center);
+    .align_y(Alignment::Center);
 
     let mut device_list = column![].spacing(5);
     for device in &self.scan_state.discovered_devices {
@@ -244,29 +207,9 @@ Implement standard styling using custom widgets stylesheets:
 * **Background:** Ultra dark charcoal/navy for the main window background.
 * **Surface Background:** Elevated grey for cards and navigation panels.
 
-### 4.2 Stylesheet Definitions
+### 4.2 Widget Styles
 
-Avoid inline manual style parameters where possible. Define modular style structs implementing Iced widget style traits (e.g. `container::StyleSheet`, `button::StyleSheet`).
-
-```rust
-pub struct ScanCardStyle;
-
-impl container::StyleSheet for ScanCardStyle {
-    type Style = Theme;
-
-    fn appearance(&self, _style: &Self::Style) -> container::Appearance {
-        container::Appearance {
-            background: Some(Background::Color(Color::from_rgb8(31, 41, 55))), // gray-800
-            border: Border {
-                radius: 8.0.into(),
-                width: 1.0,
-                color: Color::from_rgb8(55, 65, 81), // gray-700
-            },
-            ..Default::appearance()
-        }
-    }
-}
-```
+Reuse the style functions and color tokens in `src/ui/theme.rs`. Apply styles through the Iced 0.13 widget builder, for example `container(content).style(theme::card_style)` or `button(label).style(theme::primary_button)`.
 
 ---
 

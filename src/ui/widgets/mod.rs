@@ -43,7 +43,7 @@ pub fn status_badge<'a, Message: 'a>(status: &str) -> container::Container<'a, M
     let (bg_color, text_color) = match status.to_lowercase().as_str() {
         "online" | "completed" | "success" | "open" => (SUCCESS, TEXT),
         "offline" | "error" | "failed" | "closed" => (DANGER, TEXT),
-        "unknown" | "pending" | "filtered" => (WARNING, TEXT),
+        "unknown" | "pending" | "filtered" | "incomplete" => (WARNING, TEXT),
         "scanning" | "paused" | "in_progress" => (INFO, TEXT),
         _ => (SURFACE, TEXT_MUTED),
     };

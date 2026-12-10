@@ -16,8 +16,12 @@ use crate::types::{Device, Port};
 /// The entry stores the `scan_store_id` link so device details can be loaded
 /// paginated on demand.
 pub fn history_entry_from_session(summary: &ScanSessionSummary) -> ScanHistoryEntry {
+    history_entry_with_id(summary, uuid::Uuid::new_v4().to_string())
+}
+
+pub(crate) fn history_entry_with_id(summary: &ScanSessionSummary, id: String) -> ScanHistoryEntry {
     ScanHistoryEntry {
-        id: uuid::Uuid::new_v4().to_string(),
+        id,
         scan_id: summary.id.clone(),
         scan_store_id: Some(summary.id.clone()),
         cidr: summary.cidr.clone(),

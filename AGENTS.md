@@ -6,13 +6,13 @@
 
 ## 1. Project Overview
 
-**NetSentinel** is a cross-platform desktop application for network discovery, security auditing, and infrastructure monitoring. Built for Blue Team, Purple Team, and SOC analysts.
+**NetSentinel** is a desktop application for network discovery, security auditing, and infrastructure monitoring for Blue Team, Purple Team, and SOC analysts. See [Platform Status](#15-platform-status) for build and validation coverage.
 
 - **Language**: 100% Rust (backend + frontend, single binary)
 - **GUI Framework**: [Iced 0.13](https://github.com/iced-rs/iced) (Elm Architecture, GPU-accelerated)
 - **Async Runtime**: Tokio (full features)
 - **Networking**: pnet (raw packets), socket2, tokio networking
-- **Storage**: SQLite via rusqlite (`scan_results.db`, `baselines.db`, `cve-database.db`, `netsentinel-traffic.db`), JSON files (settings, history index)
+- **Storage**: SQLite via rusqlite (`scan_results.db`, `baselines.db`, `cve-database.db`, `netsentinel-traffic.db`), JSON files (settings and legacy history)
 - **IPC**: gRPC via tonic + prost (Unix Domain Socket server for inter-tool communication)
 - **Protocol**: Nexus Protocol (git submodule at `proto/`)
 - **Build**: Cargo workspace with a build script (`build.rs`) for protobuf compilation and nmap probe parsing
@@ -79,10 +79,10 @@ NetSentinel/
 │   ├── events.rs                # AppEvent + ScanEvent enums (backend -> UI event bridge)
 │   ├── types.rs                 # Core data types: Device, Port, Finding, TopologyGraph, ScanType, etc.
 │   ├── settings.rs              # Settings profiles (JSON persistence, async file I/O)
-│   ├── history.rs               # Scan history index (JSON persistence, capped at 100 entries)
+│   ├── history.rs               # Legacy JSON history and shared history entry type
 │   ├── history_adapter.rs       # Adapts ScanStore paginated device data for History view
 │   ├── scan_plan.rs             # ScanMode, ScanRisk, ScanEstimate, RetryPolicy & channel/concurrency caps
-│   ├── scan_store.rs            # SQLite-backed ScanStore (v3: sessions, devices, ports, findings, triage)
+│   ├── scan_store.rs            # SQLite ScanStore v4 for sessions, results, history visibility, and triage
 │   ├── baseline.rs              # Baseline snapshots + diff computation (SQLite-backed)
 │   ├── ipc.rs                   # gRPC IPC server (tonic, Unix Domain Socket)
 │   │
@@ -91,7 +91,7 @@ NetSentinel/
 │   │
 │   ├── state/                   # Shared mutable state management
 │   │   ├── mod.rs               # Re-exports SharedScanState & ScanSemaphores
-│   │   ├── scan_state.rs        # SharedScanState: atomics, tokio Mutexes & JoinSet supervisor
+│   │   ├── scan_state.rs        # SharedScanState with atomics, Tokio mutexes, and scan control watches
 │   │   └── semaphores.rs        # ScanSemaphores: global host/port/raw/enrichment semaphores
 │   │
 │   ├── commands/                # Backend command functions (async, called by UI)
@@ -105,7 +105,7 @@ NetSentinel/
 │   │   │   ├── stage_port_scan.rs # Stage 3: Port scanning (Connect/SYN/FIN/XMAS/NULL/UDP/SCTP)
 │   │   │   ├── stage_enrich.rs  # Stage 4: Service detection, banners, TLS, web audit, active checks
 │   │   │   ├── stage_finding.rs # Stage 5: CVE/Web/Active/TLS/Compliance findings + EPSS enrichment
-│   │   │   └── stage_persist.rs # Stage 6: SharedScanState + ScanStore persistence + UI dispatch
+│   │   │   └── stage_persist.rs # Stage 6 commits snapshots and prepares terminal events
 │   │   ├── scan_store.rs        # CRUD, paginated query & triage commands over ScanStore
 │   │   ├── scheduler.rs         # Scan scheduler scaffolding (ScanSchedule, SchedulerRuntime placeholder)
 │   │   ├── topology.rs          # build_current_topology (from cached devices, gateway & ARP cache)
@@ -169,7 +169,7 @@ NetSentinel/
 │       │   ├── dashboard.rs     # Dashboard: quick start, guided profiles, system/network/privilege info, CVE banner
 │       │   ├── scan.rs          # Scan: controls, risk overview, device table, findings panel, tabbed details, logs
 │       │   ├── topology.rs      # Topology: refreshable summary, legend, node & edge lists
-│       │   ├── history.rs       # History: past scan index + paginated ScanStore device details
+│       │   ├── history.rs       # History combines SQLite sessions and legacy entries
 │       │   ├── baseline.rs      # Baseline: save/compare/delete network snapshots
 │       │   └── settings.rs      # Settings: profile management, scan config, timing/audit, UI preferences
 │       └── widgets/             # Reusable UI components
@@ -262,7 +262,7 @@ The app has 6 pages controlled by the `Page` enum (tab order in `Page::all()`):
 | `Dashboard` | `views/dashboard.rs` | Quick Start, guided scan profiles, system/network/privilege info, CVE alerts |
 | `Scan` | `views/scan.rs` | Scan controls, risk overview, device table, findings panel, tabbed device details, logs |
 | `Topology` | `views/topology.rs` | Refreshable network topology graph summary, legend, nodes, and edges |
-| `History` | `views/history.rs` | Past scan index with on-demand paginated `ScanStore` device details |
+| `History` | `views/history.rs` | SQLite sessions and legacy JSON entries with paginated device details |
 | `Baseline` | `views/baseline.rs` | Save/compare/delete network state snapshots |
 | `Settings` | `views/settings.rs` | Profile CRUD, scan config, timing/web-audit templates, UI preferences |
 
@@ -281,7 +281,9 @@ Both subscriptions use `tokio::select!` with a periodic tick to batch discovery 
 
 - **AtomicBool** (lock-free): `is_running`, `is_paused`, `cancel_requested`
 - **AtomicU32** (lock-free): `scanned_count`, `total_hosts`, `persisted_device_count`
-- **Arc<tokio::sync::Mutex<T>>** (async-safe): `devices` (HashMap), `cancel_tx`, `current_target`, `current_scan_id`, `semaphores` (`ScanSemaphores`), `pipeline` (`JoinSet<()>`)
+- **Tokio mutexes** protect devices, the current target and scan ID, semaphores, and per-session cancellation and completion watches.
+
+The coordinator in `commands/scan.rs` owns the producers' `JoinSet` and waits for persistence to settle before finalizing the session. The persistence stage publishes devices and findings after their SQLite transaction commits.
 
 `ScanSemaphores` (`state/semaphores.rs`) provides shared `host_semaphore`, `port_semaphore`, `raw_socket_semaphore`, and `enrichment_semaphore` across all pipeline stages, configured at scan start from the profile and `scan_plan::safe_concurrency_defaults()`.
 
@@ -348,6 +350,7 @@ ScanMode        — DiscoveryOnly | PortScanOnly | FullAudit | RescanSelected
 ```rust
 ScanHistoryEntry — { id, scan_id, scan_store_id, cidr, device_count, duration_ms, status, timestamp }
 ScanSession      — { id, cidr, total_hosts, config: StoredScanConfig, started_at }
+ScanSessionStatus — Running | Completed | Cancelled | Error
 Baseline         — { id, name, description, devices, scan_cidr, created_at }
 BaselineDiff     — { baseline_id, baseline_name, new_hosts, removed_hosts,
                      changed_ports, new_services, scan_timestamp }
@@ -361,14 +364,16 @@ BaselineDiff     — { baseline_id, baseline_name, new_hosts, removed_hosts,
 |------|--------|----------|--------|
 | Settings profiles | JSON | `{config_dir}/profiles.json` | `settings.rs` |
 | Current settings | JSON | `{config_dir}/current_settings.json` | `settings.rs` |
-| Scan history index | JSON (capped at 100) | `{config_dir}/scan_history.json` | `history.rs` |
-| Scan results, findings & triage | SQLite (`ScanStore`) | `{config_dir}/scan_results.db` | `scan_store.rs` |
+| Legacy scan history | JSON | `{config_dir}/scan_history.json` | `history.rs` |
+| Scan sessions, results, history visibility & triage | SQLite (`ScanStore`, schema v4) | `{config_dir}/scan_results.db` | `scan_store.rs` |
 | Baselines | SQLite | `{config_dir}/baselines.db` | `baseline.rs` |
 | CVE database | SQLite (extracted from `assets/cve-database.db`) | `{local_data_dir}/com.netsentinel.app/cve-database.db` | `network/cve.rs` |
 | Captured flows & alerts | SQLite | `{local_data_dir}/com.netsentinel.app/netsentinel-traffic.db` | `network/capture.rs` |
 | Nmap probes | Bincode (compiled) | `OUT_DIR/nmap_probes.bin` | `build.rs` |
 
-`config_dir` is determined by `dirs::config_dir()` (via `commands/settings.rs::get_config_dir`), and `local_data_dir` by `dirs::data_local_dir()`.
+`config_dir` is the `netsentinel` subdirectory of `dirs::config_dir()`. `local_data_dir` is `dirs::data_local_dir()`.
+
+SQLite commits each device snapshot, its ports, findings, and progress together. Finalization records the outcome, progress, duration, and any reported error in one transaction. History combines SQLite summaries with legacy JSON entries and displays the newest 100. Removing a SQLite entry from History hides it and retains its stored results.
 
 ---
 
@@ -406,11 +411,11 @@ The `nmap_parser` crate is a standalone library that defines `Probe`, `Match`, a
 ### 8.3 Build & Run Commands
 
 ```bash
-cargo build              # Standard debug build
-cargo build --release    # Optimized release build
-cargo run                # Run in debug mode
-cargo test               # Run all tests
-./dev-elevated.sh        # Build + run with root privileges (for raw socket scans)
+cargo build                     # Standard debug build
+cargo build --release           # Optimized release build
+cargo run --bin netsentinel     # Run the GUI in debug mode
+cargo test --workspace --locked # Run tests using Cargo.lock
+./dev-elevated.sh               # Build and run with root privileges
 ```
 
 ---
@@ -441,7 +446,7 @@ The application detects privileges at startup via `commands/privilege.rs` and `n
 | Concurrent ports (pipeline cap) | 256 max (`MAX_SAFE_PORT_CONCURRENCY`) | `ScanSemaphores::port_semaphore` |
 | Pipeline stage channels | 16–64 (`scan_plan.rs`) | Bounded `tokio::sync::mpsc` backpressure |
 | ARP packet rate | 50 packets/second | Rate limiter |
-| Scan history index | 100 max | Eviction of oldest entries (`history.rs`) |
+| History view | 100 newest entries | Display limit in `commands/history.rs` |
 | Scan log buffer (UI) | 200 entries | Ring buffer (remove oldest) |
 | Event channel batch interval | 200ms | `tokio::time::interval` in subscriptions |
 | IPC channel buffer | 1024 messages | `mpsc::channel(1024)` |
@@ -577,13 +582,13 @@ Subscription::run_with_id(
 
 ---
 
-## 15. Platform Support
+## 15. Platform Status
 
 | Platform | Discovery | Gateway Detection | Notes |
 |----------|-----------|-------------------|-------|
-| Linux | `/proc/net/arp`, raw sockets via pnet | `/proc/net/route` | Full raw socket support with CAP_NET_RAW |
-| Windows | `arp -a` command | `route print` | Requires admin for raw sockets |
-| macOS | `arp -a` command | `route -n get default` | Full raw socket support |
+| Linux | `/proc/net/arp`, raw sockets via pnet | `/proc/net/route` | Build and tests verified on x86-64 |
+| Windows | `arp -a` command | `route print` | Build blocked by the Unix-only IPC module |
+| macOS | `arp -a` command | `route -n get default` | Build and runtime validation pending |
 
 ---
 
@@ -594,7 +599,8 @@ Tests are embedded in-module using `#[cfg(test)]` blocks. Key test coverage incl
 - `types.rs` — Finding constructors, TTL estimation, service name mapping, serialization
 - `settings.rs` — Profile creation, serialization roundtrips, defaults
 - `history.rs` & `history_adapter.rs` — CRUD operations, 100-entry cap, legacy deserialization, paginated device summaries
-- `scan_store.rs` — SQLite schema migrations (v3), sessions, devices, ports, paginated findings, triage persistence
+- `scan_store.rs` — SQLite v4 migration, atomic device snapshots, session finalization, paginated results, and triage persistence
+- `commands/scan.rs`, `commands/history.rs`, and `ui/mod.rs` — Concurrent cancellation, failed finalization, history reopening, and stale Iced responses
 - `scan_plan.rs` — Risk estimation, safe concurrency defaults, retry backoff, bounded channels
 - `baseline.rs` — Diff computation (new/removed hosts, port changes), SQLite roundtrip
 - `network/topology.rs` & `commands/topology.rs` — Graph construction, placeholder filtering
@@ -602,7 +608,7 @@ Tests are embedded in-module using `#[cfg(test)]` blocks. Key test coverage incl
 
 Run tests with:
 ```bash
-cargo test
+cargo test --workspace --locked
 ```
 
 ---

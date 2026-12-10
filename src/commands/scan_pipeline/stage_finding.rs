@@ -8,6 +8,7 @@ use tokio::task::JoinSet;
 use super::context::{wait_if_paused, PipelineContext};
 use crate::error::ScanError;
 use crate::events::AppEvent;
+use crate::network::cve::CveMatch;
 use crate::reporting::compliance::ComplianceEngine;
 use crate::types::{Device, Finding, FindingCategory};
 
@@ -20,7 +21,7 @@ pub async fn stage_finding_gen(
     ctx: Arc<PipelineContext>,
     enable_findings: bool,
     mut in_rx: mpsc::Receiver<Device>,
-    out_tx: mpsc::Sender<(Device, Vec<Finding>)>,
+    out_tx: mpsc::Sender<(Device, Vec<CveMatch>)>,
 ) -> Result<(), ScanError> {
     let mut join_set = JoinSet::new();
     let mut pause_rx = ctx.pause_rx.clone();
@@ -78,8 +79,8 @@ pub async fn stage_finding_gen(
 
             // Process finished sub-tasks
             Some(res) = join_set.join_next(), if !join_set.is_empty() => {
-                if let Ok(Ok((device, findings))) = res {
-                    if out_tx.send((device, findings)).await.is_err() {
+                if let Ok(Ok((device, cve_matches))) = res {
+                    if out_tx.send((device, cve_matches)).await.is_err() {
                         break;
                     }
                 }
@@ -91,8 +92,8 @@ pub async fn stage_finding_gen(
                     Some(device) => device,
                     None => {
                         while let Some(res) = join_set.join_next().await {
-                            if let Ok(Ok((device, findings))) = res {
-                                if out_tx.send((device, findings)).await.is_err() {
+                            if let Ok(Ok((device, cve_matches))) = res {
+                                if out_tx.send((device, cve_matches)).await.is_err() {
                                     break;
                                 }
                             }
@@ -115,7 +116,7 @@ pub async fn stage_finding_gen(
                 let ctx_c = ctx.clone();
 
                 join_set.spawn(async move {
-                    let mut new_findings = Vec::new();
+                    let mut cve_matches = Vec::new();
 
                     // 1. CVE Lookup on grabbed banners
                     if !device.banner_results.is_empty() {
@@ -136,10 +137,8 @@ pub async fn stage_finding_gen(
                         for cve in cve_results.into_iter().flatten() {
                             let finding = Finding::from_cve(&cve)
                                 .with_scan_id(ctx_c.scan_id.clone());
-                            let _ = ctx_c.event_tx.send(AppEvent::CveAlert(cve));
-                            if push_unique_finding(&mut device.findings, finding.clone()) {
-                                new_findings.push(finding);
-                            }
+                            push_unique_finding(&mut device.findings, finding);
+                            cve_matches.push(cve);
                         }
                     }
 
@@ -150,9 +149,7 @@ pub async fn stage_finding_gen(
                         .map(|finding| finding.with_scan_id(ctx_c.scan_id.clone()))
                         .collect();
                     for finding in web_findings {
-                        if push_unique_finding(&mut device.findings, finding.clone()) {
-                            new_findings.push(finding);
-                        }
+                        push_unique_finding(&mut device.findings, finding);
                     }
 
                     // 3. Active Check Findings
@@ -162,9 +159,7 @@ pub async fn stage_finding_gen(
                         .map(|finding| finding.with_scan_id(ctx_c.scan_id.clone()))
                         .collect();
                     for finding in active_findings {
-                        if push_unique_finding(&mut device.findings, finding.clone()) {
-                            new_findings.push(finding);
-                        }
+                        push_unique_finding(&mut device.findings, finding);
                     }
 
                     // 4. EPSS enrichment for CVE findings
@@ -208,9 +203,7 @@ pub async fn stage_finding_gen(
                         .map(|finding| finding.with_scan_id(ctx_c.scan_id.clone()))
                         .collect();
                     for finding in tls_findings {
-                        if push_unique_finding(&mut device.findings, finding.clone()) {
-                            new_findings.push(finding);
-                        }
+                        push_unique_finding(&mut device.findings, finding);
                     }
 
                     // 6. Compliance findings
@@ -219,18 +212,10 @@ pub async fn stage_finding_gen(
                         .map(|finding| finding.with_scan_id(ctx_c.scan_id.clone()))
                         .collect::<Vec<_>>();
                     for finding in compliance_findings {
-                        if push_unique_finding(&mut device.findings, finding.clone()) {
-                            new_findings.push(finding);
-                        }
+                        push_unique_finding(&mut device.findings, finding);
                     }
 
-                    if !new_findings.is_empty() {
-                        let _ = ctx_c
-                            .event_tx
-                            .send(AppEvent::FindingsDiscovered(new_findings.clone()));
-                    }
-
-                    Ok::<(Device, Vec<Finding>), ScanError>((device, new_findings))
+                    Ok::<(Device, Vec<CveMatch>), ScanError>((device, cve_matches))
                 });
             }
 
@@ -240,10 +225,8 @@ pub async fn stage_finding_gen(
     Ok(())
 }
 
-fn push_unique_finding(findings: &mut Vec<Finding>, finding: Finding) -> bool {
-    if findings.iter().any(|existing| existing.id == finding.id) {
-        return false;
+fn push_unique_finding(findings: &mut Vec<Finding>, finding: Finding) {
+    if !findings.iter().any(|existing| existing.id == finding.id) {
+        findings.push(finding);
     }
-    findings.push(finding);
-    true
 }

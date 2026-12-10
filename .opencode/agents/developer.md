@@ -22,8 +22,8 @@ Use only the tokens necessary for the requested task: no filler, no broad refact
 ### 2. Async Concurrency & Non-Blocking GUI
 
 - **Never Block the Main Thread**: All network/port scans, file system writes, and SQLite queries are I/O bound and must run asynchronously. Use Tokio's async operations, or wrap blocking actions in `tokio::task::spawn_blocking`.
-- **Command Integration**: For single asynchronous updates (e.g. settings write), use Iced's `Command::perform`.
-- **Subscription Streaming**: For streaming background progress (e.g. discovery packet sweeps), use channel-based subscriptions (`subscription::channel` or `Subscription::run`) to feed events into the UI message loop.
+- **Task Integration**: For single asynchronous updates (e.g. settings write), use Iced's `Task::perform`.
+- **Subscription Streaming**: For streaming background progress (e.g. discovery packet sweeps), use channel-based subscriptions (`Subscription::run_with_id` with `iced::stream::channel`) to feed events into the UI message loop.
 - **Deadlock Prevention**: Use Tokio's async locks or scope standard locks carefully. Never hold standard mutex or read-write locks (`MutexGuard` or `RwLockGuard`) across an `.await` boundary.
 
 ### 3. Rust Safety & Robust Error Handling

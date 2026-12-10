@@ -253,6 +253,7 @@ pub enum Message {
         duration_ms: u64,
         devices: Vec<Device>,
         status: String,
+        error_message: Option<String>,
     },
     ScanLogReceived {
         level: String,
@@ -320,15 +321,15 @@ pub enum Message {
     SettingsRefreshRateChanged(String),
 
     // History
-    HistoryLoaded(Result<Vec<ScanHistoryEntry>, String>),
+    HistoryLoaded(u64, Result<Vec<ScanHistoryEntry>, String>),
     HistoryEntryDeleted(Result<String, String>),
     DeleteHistoryEntry(String),
     HistoryCleared(Result<(), String>),
     ClearHistory,
     HistoryEntryToggled(String),
-    HistoryDevicesLoaded(Result<(String, Vec<StoredDeviceSummary>, u32), String>),
+    HistoryDevicesLoaded(u64, Result<(Vec<StoredDeviceSummary>, u32), String>),
     HistoryDeviceSelected(String),
-    HistoryDeviceDetailLoaded(Result<Device, String>),
+    HistoryDeviceDetailLoaded(u64, Result<Option<Device>, String>),
 
     // Baseline
     BaselinesLoaded(Result<Vec<Baseline>, String>),
@@ -468,6 +469,8 @@ pub struct NetSentinelApp {
 
     // History
     history_entries: Vec<ScanHistoryEntry>,
+    history_load_generation: u64,
+    history_selection_generation: u64,
     expanded_history: Option<String>,
     history_devices: Vec<StoredDeviceSummary>,
     history_devices_total: u32,
@@ -568,6 +571,8 @@ impl NetSentinelApp {
             settings_profile: SettingsProfile::default_profile(),
             settings_profiles: Vec::new(),
             history_entries: Vec::new(),
+            history_load_generation: 0,
+            history_selection_generation: 0,
             expanded_history: None,
             history_devices: Vec::new(),
             history_devices_total: 0,
@@ -603,7 +608,7 @@ impl NetSentinelApp {
             load_platform_caps(),
             load_settings(),
             load_settings_profiles(),
-            load_history(),
+            load_history(app.history_load_generation),
             load_baselines(),
             load_triage_snapshot(),
             ipc_task,
@@ -1220,6 +1225,42 @@ impl NetSentinelApp {
         warnings
     }
 
+    fn reload_history(&mut self) -> Task<Message> {
+        self.history_load_generation = self.history_load_generation.wrapping_add(1);
+        load_history(self.history_load_generation)
+    }
+
+    fn clear_history_selection(&mut self) {
+        self.history_selection_generation = self.history_selection_generation.wrapping_add(1);
+        self.expanded_history = None;
+        self.history_devices.clear();
+        self.history_devices_total = 0;
+        self.history_devices_scan_id = None;
+        self.history_device_detail = None;
+    }
+
+    fn open_history_entry(&mut self, id: String) -> Task<Message> {
+        self.clear_history_selection();
+        let Some(entry) = self.history_entries.iter().find(|entry| entry.id == id) else {
+            return Task::none();
+        };
+        self.expanded_history = Some(id);
+        let Some(scan_id) = entry.scan_store_id.clone() else {
+            return Task::none();
+        };
+        self.history_devices_scan_id = Some(scan_id.clone());
+        let generation = self.history_selection_generation;
+        Task::perform(
+            async move {
+                crate::commands::get_history_devices_page(scan_id, 50, 0)
+                    .await
+                    .map(|page| (page.items, page.total))
+                    .map_err(|e| e.to_string())
+            },
+            move |result| Message::HistoryDevicesLoaded(generation, result),
+        )
+    }
+
     /// Handle state updates and dispatch async commands
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
@@ -1313,6 +1354,7 @@ impl NetSentinelApp {
 
                 self.is_scanning = true;
                 self.is_paused = false;
+                self.status_message = None;
                 self.scan_progress = 0.0;
                 self.scan_scanned = 0;
                 self.scan_total = 0;
@@ -1560,12 +1602,27 @@ impl NetSentinelApp {
                 duration_ms,
                 devices,
                 status,
+                error_message,
             } => {
                 self.is_scanning = false;
                 self.is_paused = false;
-                self.scan_progress = 1.0;
-                let rescan_cidr = self.rescan_target_cidr.take();
-                if rescan_cidr.is_some() {
+                let device_label = if device_count == 1 {
+                    "device"
+                } else {
+                    "devices"
+                };
+                let message = format!("Scan {status}. Saved {device_count} {device_label}.");
+                self.status_message = Some(match error_message {
+                    Some(error) => format!("{message} {error}"),
+                    None => message,
+                });
+                self.push_ui_log(
+                    if status == "error" { "error" } else { "info" },
+                    format!("Scan {scan_id} ended in {duration_ms} ms ({status})"),
+                    None,
+                );
+
+                if self.rescan_target_cidr.take().is_some() {
                     for device in devices {
                         if let Some(existing) = self
                             .discovered_devices
@@ -1588,30 +1645,7 @@ impl NetSentinelApp {
                 self.update_selected_device_snapshot();
                 self.update_filtered_devices();
 
-                // Persist scan to history automatically, then reload history
-                let cidr = rescan_cidr.unwrap_or_else(|| self.scan_cidr.clone());
-                let entry = crate::history::ScanHistoryEntry {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    scan_store_id: Some(scan_id.clone()),
-                    scan_id,
-                    cidr,
-                    device_count,
-                    duration_ms,
-                    status,
-                    timestamp: chrono::Utc::now().timestamp(),
-                };
-
-                Task::perform(
-                    async move {
-                        if let Err(e) = crate::commands::save_scan_history(entry).await {
-                            tracing::warn!("Failed to persist scan history: {}", e);
-                        }
-                        crate::commands::get_scan_history()
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::HistoryLoaded,
-                )
+                self.reload_history()
             }
 
             Message::ScanLogReceived {
@@ -1745,6 +1779,7 @@ impl NetSentinelApp {
 
                 self.is_scanning = true;
                 self.is_paused = false;
+                self.status_message = None;
                 self.scan_progress = 0.0;
                 self.scan_scanned = 0;
                 self.scan_total = 1;
@@ -1872,9 +1907,7 @@ impl NetSentinelApp {
             Message::HostUrlOpened(result) => {
                 match result {
                     Ok(url) => self.status_message = Some(format!("Opened {}", url)),
-                    Err(e) => {
-                        self.status_message = Some(format!("Failed to open browser: {}", e))
-                    }
+                    Err(e) => self.status_message = Some(format!("Failed to open browser: {}", e)),
                 }
                 Task::none()
             }
@@ -2019,14 +2052,10 @@ impl NetSentinelApp {
             }
 
             Message::ScanStopResult(result) => {
-                self.is_scanning = false;
-                self.is_paused = false;
-                self.rescan_target_cidr = None;
-                if let Ok(mut guard) = self.event_rx.try_lock() {
-                    *guard = None;
-                }
                 if let Err(e) = result {
-                    self.status_message = Some(format!("Failed to stop scan: {}", e));
+                    if self.is_scanning {
+                        self.status_message = Some(format!("Failed to stop scan: {}", e));
+                    }
                 }
                 Task::none()
             }
@@ -2291,9 +2320,30 @@ impl NetSentinelApp {
             }
 
             // ── History ─────────────────────────────────────────────────
-            Message::HistoryLoaded(result) => {
+            Message::HistoryLoaded(generation, result) => {
+                if generation != self.history_load_generation {
+                    return Task::none();
+                }
                 match result {
-                    Ok(entries) => self.history_entries = entries,
+                    Ok(entries) => {
+                        let refresh = self.expanded_history.clone().filter(|id| {
+                            let previous =
+                                self.history_entries.iter().find(|entry| &entry.id == id);
+                            let current = entries.iter().find(|entry| &entry.id == id);
+                            match (previous, current) {
+                                (Some(previous), Some(current)) => {
+                                    previous.device_count != current.device_count
+                                        || previous.status != current.status
+                                        || previous.scan_store_id != current.scan_store_id
+                                }
+                                _ => true,
+                            }
+                        });
+                        self.history_entries = entries;
+                        if let Some(id) = refresh {
+                            return self.open_history_entry(id);
+                        }
+                    }
                     Err(e) => self.status_message = Some(format!("Failed to load history: {}", e)),
                 }
                 Task::none()
@@ -2303,10 +2353,13 @@ impl NetSentinelApp {
                 match result {
                     Ok(id) => {
                         self.history_entries.retain(|e| e.id != id);
+                        if self.expanded_history.as_ref() == Some(&id) {
+                            self.clear_history_selection();
+                        }
                     }
                     Err(e) => self.status_message = Some(format!("Failed to delete entry: {}", e)),
                 }
-                Task::none()
+                self.reload_history()
             }
 
             Message::DeleteHistoryEntry(id) => {
@@ -2324,10 +2377,13 @@ impl NetSentinelApp {
 
             Message::HistoryCleared(result) => {
                 match result {
-                    Ok(()) => self.history_entries.clear(),
+                    Ok(()) => {
+                        self.history_entries.clear();
+                        self.clear_history_selection();
+                    }
                     Err(e) => self.status_message = Some(format!("Failed to clear history: {}", e)),
                 }
-                Task::none()
+                self.reload_history()
             }
 
             Message::ClearHistory => Task::perform(
@@ -2340,44 +2396,20 @@ impl NetSentinelApp {
             ),
 
             Message::HistoryEntryToggled(id) => {
-                if self.expanded_history.as_deref() == Some(&id) {
-                    self.expanded_history = None;
-                    self.history_devices.clear();
-                    self.history_devices_total = 0;
-                    self.history_devices_scan_id = None;
-                    self.history_device_detail = None;
+                if self.expanded_history.as_ref() == Some(&id) {
+                    self.clear_history_selection();
                     Task::none()
                 } else {
-                    self.expanded_history = Some(id.clone());
-                    self.history_device_detail = None;
-
-                    if let Some(entry) = self.history_entries.iter().find(|e| e.id == id).cloned() {
-                        if let Some(scan_store_id) = entry.scan_store_id {
-                            self.history_devices_scan_id = Some(scan_store_id.clone());
-                            let scan_id_for_task = scan_store_id.clone();
-                            return Task::perform(
-                                async move {
-                                    crate::commands::get_history_devices_page(
-                                        scan_id_for_task.clone(),
-                                        50,
-                                        0,
-                                    )
-                                    .await
-                                    .map(|page| (scan_id_for_task, page.items, page.total))
-                                    .map_err(|e| e.to_string())
-                                },
-                                Message::HistoryDevicesLoaded,
-                            );
-                        }
-                    }
-                    Task::none()
+                    self.open_history_entry(id)
                 }
             }
 
-            Message::HistoryDevicesLoaded(result) => {
+            Message::HistoryDevicesLoaded(generation, result) => {
+                if generation != self.history_selection_generation {
+                    return Task::none();
+                }
                 match result {
-                    Ok((scan_id, devices, total)) => {
-                        self.history_devices_scan_id = Some(scan_id);
+                    Ok((devices, total)) => {
                         self.history_devices = devices;
                         self.history_devices_total = total;
                     }
@@ -2389,25 +2421,32 @@ impl NetSentinelApp {
             }
 
             Message::HistoryDeviceSelected(ip) => {
-                if let Some(scan_id) = self.history_devices_scan_id.clone() {
-                    return Task::perform(
-                        async move {
-                            crate::commands::get_history_device_detail(scan_id, ip)
-                                .await
-                                .map(|device| {
-                                    device.unwrap_or_else(|| Device::new("0.0.0.0".to_string()))
-                                })
-                                .map_err(|e| e.to_string())
-                        },
-                        Message::HistoryDeviceDetailLoaded,
-                    );
+                let Some(scan_id) = self.history_devices_scan_id.clone() else {
+                    return Task::none();
+                };
+                if !self.history_devices.iter().any(|summary| summary.ip == ip) {
+                    return Task::none();
                 }
-                Task::none()
+                self.history_selection_generation =
+                    self.history_selection_generation.wrapping_add(1);
+                let generation = self.history_selection_generation;
+                self.history_device_detail = None;
+                Task::perform(
+                    async move {
+                        crate::commands::get_history_device_detail(scan_id, ip)
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    move |result| Message::HistoryDeviceDetailLoaded(generation, result),
+                )
             }
 
-            Message::HistoryDeviceDetailLoaded(result) => {
+            Message::HistoryDeviceDetailLoaded(generation, result) => {
+                if generation != self.history_selection_generation {
+                    return Task::none();
+                }
                 match result {
-                    Ok(device) => self.history_device_detail = Some(device),
+                    Ok(device) => self.history_device_detail = device,
                     Err(e) => {
                         self.status_message = Some(format!("Failed to load device detail: {}", e))
                     }
@@ -3046,7 +3085,7 @@ impl NetSentinelApp {
                                         Some(AppEvent::ScanProgress { scanned, total, current_target }) => {
                                             if output.send(Message::ScanProgress { scanned, total, target: current_target }).await.is_err() { break; }
                                         }
-                                        Some(AppEvent::ScanComplete { scan_id, device_count, duration_ms, status, devices }) => {
+                                        Some(AppEvent::ScanComplete { scan_id, device_count, duration_ms, status, devices, error_message }) => {
                                             if !buffer.is_empty() {
                                                 let batch = std::mem::take(&mut buffer);
                                                 let _ = output.send(Message::DevicesDiscovered(batch)).await;
@@ -3055,7 +3094,10 @@ impl NetSentinelApp {
                                                 let batch = std::mem::take(&mut findings_buffer);
                                                 let _ = output.send(Message::FindingsReceived(batch)).await;
                                             }
-                                            if output.send(Message::ScanCompleted { scan_id, device_count, duration_ms, devices, status }).await.is_err() { break; }
+                                            let _ = output.send(Message::ScanCompleted {
+                                                scan_id, device_count, duration_ms, devices, status, error_message,
+                                            }).await;
+                                            break;
                                         }
                                         Some(AppEvent::ScanLog { level, message, target, timestamp }) => {
                                             if output.send(Message::ScanLogReceived { level, message, target, timestamp }).await.is_err() { break; }
@@ -3163,14 +3205,14 @@ fn load_settings_profiles() -> Task<Message> {
 }
 
 /// Load scan history
-fn load_history() -> Task<Message> {
+fn load_history(generation: u64) -> Task<Message> {
     Task::perform(
         async {
             crate::commands::get_scan_history()
                 .await
                 .map_err(|e| e.to_string())
         },
-        Message::HistoryLoaded,
+        move |result| Message::HistoryLoaded(generation, result),
     )
 }
 
@@ -3268,4 +3310,115 @@ pub fn run() -> iced::Result {
     iced::application("NetSentinel", NetSentinelApp::update, NetSentinelApp::view)
         .subscription(NetSentinelApp::subscription)
         .run_with(NetSentinelApp::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history_entry(id: &str) -> ScanHistoryEntry {
+        ScanHistoryEntry {
+            id: id.to_owned(),
+            scan_id: id.to_owned(),
+            scan_store_id: Some(id.to_owned()),
+            cidr: "192.0.2.0/30".to_owned(),
+            device_count: 1,
+            duration_ms: 10,
+            status: "error".to_owned(),
+            timestamp: 100,
+        }
+    }
+
+    fn stored_device(scan_id: &str, ip: &str) -> StoredDeviceSummary {
+        StoredDeviceSummary {
+            scan_id: scan_id.to_owned(),
+            ip: ip.to_owned(),
+            mac: String::new(),
+            hostname: None,
+            vendor: None,
+            os: None,
+            status: "online".to_owned(),
+            port_count: 0,
+            open_port_count: 0,
+            finding_count: 0,
+            last_seen: 100,
+        }
+    }
+
+    #[test]
+    fn history_ignores_replies_for_previous_session_and_device_selection() {
+        let (mut app, _) = NetSentinelApp::new();
+        app.history_entries = vec![history_entry("first"), history_entry("second")];
+        drop(app.update(Message::HistoryEntryToggled("first".into())));
+        let first_page = app.history_selection_generation;
+        drop(app.update(Message::HistoryEntryToggled("second".into())));
+        let second_page = app.history_selection_generation;
+
+        drop(app.update(Message::HistoryDevicesLoaded(
+            first_page,
+            Ok((vec![stored_device("first", "192.0.2.1")], 1)),
+        )));
+        assert!(app.history_devices.is_empty());
+        assert_eq!(app.history_devices_scan_id.as_deref(), Some("second"));
+
+        drop(app.update(Message::HistoryDevicesLoaded(
+            second_page,
+            Ok((
+                vec![
+                    stored_device("second", "192.0.2.2"),
+                    stored_device("second", "192.0.2.3"),
+                ],
+                2,
+            )),
+        )));
+        drop(app.update(Message::HistoryDeviceSelected("192.0.2.2".into())));
+        let first_device = app.history_selection_generation;
+        drop(app.update(Message::HistoryDeviceSelected("192.0.2.3".into())));
+        let second_device = app.history_selection_generation;
+        drop(app.update(Message::HistoryDeviceDetailLoaded(second_device, Ok(None))));
+        drop(app.update(Message::HistoryDeviceDetailLoaded(
+            first_device,
+            Ok(Some(Device::new("192.0.2.2".into()))),
+        )));
+        assert!(app.history_device_detail.is_none());
+        assert_eq!(app.history_devices_total, 2);
+
+        let mut updated = history_entry("second");
+        updated.device_count = 3;
+        updated.status = "completed".into();
+        drop(app.update(Message::HistoryLoaded(0, Ok(vec![updated]))));
+        assert_eq!(app.expanded_history.as_deref(), Some("second"));
+        assert!(app.history_devices.is_empty());
+        assert_ne!(app.history_selection_generation, second_device);
+        drop(views::history::view(&app));
+    }
+
+    #[test]
+    fn failed_scan_displays_saved_results_and_preserves_partial_progress() {
+        let (mut app, _) = NetSentinelApp::new();
+        app.is_scanning = true;
+        drop(app.update(Message::ScanProgress {
+            scanned: 2,
+            total: 4,
+            target: "192.0.2.2".into(),
+        }));
+        drop(app.update(Message::ScanCompleted {
+            scan_id: "scan-failed".into(),
+            device_count: 1,
+            duration_ms: 20,
+            devices: vec![Device::new("192.0.2.1".into())],
+            status: "error".into(),
+            error_message: Some("Could not save device 192.0.2.2".into()),
+        }));
+
+        assert!(!app.is_scanning);
+        assert_eq!(app.scan_progress, 0.5);
+        assert_eq!(app.discovered_devices.len(), 1);
+        assert_eq!(app.discovered_devices[0].ip, "192.0.2.1");
+        assert_eq!(app.history_load_generation, 1);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Scan error. Saved 1 device. Could not save device 192.0.2.2")
+        );
+    }
 }

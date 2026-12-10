@@ -1,6 +1,6 @@
 # NetSentinel
 
-NetSentinel is a cross-platform desktop application for network discovery, security auditing, and infrastructure monitoring. Built for Blue Team, Purple Team, and SOC analysts, it combines a high-performance Rust scanning engine with a modern native Rust GUI (Iced) to deliver real-time network intelligence without leaving your desktop.
+NetSentinel is a desktop application for network discovery, security auditing, and infrastructure monitoring. It combines a Rust scanning engine and an Iced desktop interface for Blue Team, Purple Team, and SOC analysts. See [Platform Status](#platform-status) for build and validation coverage.
 
 
 ## Features
@@ -15,7 +15,7 @@ Features are grouped by maturity. Items in **Experimental** have initial impleme
 - **ARP Table Discovery** — Passive discovery from the system ARP cache (no privileges needed)
 - **Device & Network Information** — Local system and network interface summary
 - **Settings Profiles** — Persistent scan configurations with CRUD management (`TimingTemplate`, `WebAuditProfile`, `ScanMode`, active checks, and discovery methods)
-- **SQLite Scan Store & Paginated History** — Incremental SQLite persistence (`scan_results.db`) for sessions, devices, ports, and findings, integrated with scan history (summary index capped at 100 entries, paginated device details loaded on demand)
+- **SQLite Scan Store & Paginated History** — Each device, its ports, and its findings are committed together in `scan_results.db`. A failed write rolls back the affected device and preserves earlier commits. History displays up to 100 sessions, includes legacy JSON entries, and loads device details on demand. Sessions without a recorded completion appear as incomplete.
 - **Baseline Snapshots** — Save network state (from active scan or `ScanStore`) as SQLite-backed baselines and diff against future scans
 - **Advanced Search, Filter & Sortable Tables** — Real-time filtering by query, device status, open ports, and findings, plus click-to-sort columns (`IP`, `MAC`, `Vendor`, `Hostname`, `Open Ports`, `Findings`, `Last Seen`)
 - **Analytical Results & Findings Inspection** — Risk overview panel, filterable findings list (`severity`, `host`, `category`, exploitable/external-like toggles), tabbed device details (`Overview`, `Ports`, `Services`, `Findings`, `TLS`, `Web`, `History`), and searchable/exportable scan logs
@@ -86,7 +86,7 @@ These modules are implemented and wired into the UI/scan pipeline but may be inc
 
 ## Architecture
 
-The project follows a unified architecture within a single Rust binary, eliminating IPC overhead and the need for a web runtime.
+The desktop interface calls the scanning engine within the same Rust binary. The gRPC server provides IPC for external Nexus tools.
 
 ### High-Level Components
 
@@ -130,7 +130,7 @@ The project follows a unified architecture within a single Rust binary, eliminat
 ### Key Architectural Patterns
 
 - **Elm Architecture (Model-View-Update)**: Strict separation of UI state (`NetSentinelApp`), message handlers (`update()`), and pure rendering (`view()`)
-- **Staged Tokio Pipeline**: Bounded `mpsc` channels (`scan_plan.rs`) connect `stage_target`, `stage_discovery`, `stage_port_scan`, `stage_enrich`, `stage_finding`, and `stage_persist`, supervised by a `JoinSet` in `SharedScanState`
+- **Staged Tokio Pipeline**: Bounded `mpsc` channels (`scan_plan.rs`) connect target expansion through persistence. The scan coordinator supervises the producer tasks and settles any in-flight database write before finalizing a cancelled session.
 - **Event Bridge System**: Backend events flow to the UI through two channel-based subscriptions (scanner events + IPC events), batched at 200ms intervals
 - **Shared State Management**: `SharedScanState` uses `AtomicBool`/`AtomicU32` for lock-free flags, `Arc<tokio::sync::Mutex<T>>` for complex data, and `ScanSemaphores` for shared concurrency limits
 - **Async Command Pattern**: UI dispatches async work via `Task::perform`, backend operations return `Result<T, ScanError>`
@@ -142,8 +142,8 @@ The project follows a unified architecture within a single Rust binary, eliminat
 |------|--------|----------|
 | Settings profiles | JSON | `{config_dir}/profiles.json` |
 | Current settings | JSON | `{config_dir}/current_settings.json` |
-| Scan history index | JSON (capped at 100) | `{config_dir}/scan_history.json` |
-| Scan results, findings & triage | SQLite (`ScanStore`) | `{config_dir}/scan_results.db` |
+| Legacy scan history | JSON | `{config_dir}/scan_history.json` |
+| Scan sessions, results, history visibility & triage | SQLite (`ScanStore`, schema v4) | `{config_dir}/scan_results.db` |
 | Baselines | SQLite | `{config_dir}/baselines.db` |
 | CVE database | SQLite (extracted from `assets/cve-database.db`) | `{local_data_dir}/com.netsentinel.app/cve-database.db` |
 | Captured flows & alerts | SQLite (`capture.rs`) | `{local_data_dir}/com.netsentinel.app/netsentinel-traffic.db` |
@@ -155,7 +155,7 @@ The project follows a unified architecture within a single Rust binary, eliminat
 
 | Dependency | Version | Purpose |
 |------------|---------|---------|
-| Rust | >= 1.77.2 | Main language runtime |
+| Rust | Stable | The locked dependency graph on Linux requires at least Rust 1.88. |
 | GCC/Clang | Recent | C compiler for native crates |
 
 **Ubuntu/Debian:**
@@ -186,16 +186,16 @@ cargo build --release
 
 ```bash
 # Standard development mode
-cargo run
+cargo run --bin netsentinel
 
 # With elevated privileges (for SYN scan, ICMP, ARP sweep)
-sudo -E ./dev-elevated.sh
+./dev-elevated.sh
 ```
 
 ### Testing
 
 ```bash
-cargo test
+cargo test --workspace --locked
 ```
 
 ## Privilege Levels
@@ -227,13 +227,13 @@ The following features require root/administrator access or `CAP_NET_RAW` on Lin
 - **SCTP INIT Scan** — crafts raw SCTP INIT packets
 - **Background Packet Capture** — opens promiscuous datalink capture channel
 
-## Supported Platforms
+## Platform Status
 
 | Platform | Discovery | Gateway Detection | Notes |
 |----------|-----------|-------------------|-------|
-| Linux | `/proc/net/arp`, raw sockets via pnet | `/proc/net/route` | Full raw socket support with CAP_NET_RAW |
-| Windows | `arp -a` command | `route print` | Requires admin for raw sockets |
-| macOS | `arp -a` command | `route -n get default` | Full raw socket support |
+| Linux | `/proc/net/arp`, raw sockets via pnet | `/proc/net/route` | Build and tests verified on x86-64 |
+| Windows | `arp -a` command | `route print` | Build blocked by the Unix-only IPC module |
+| macOS | `arp -a` command | `route -n get default` | Build and runtime validation pending |
 
 ## Build System
 
@@ -259,7 +259,7 @@ The `nmap_parser` crate is a standalone library that defines `Probe`, `Match`, a
 | Concurrent ports (pipeline cap) | 256 max (`MAX_SAFE_PORT_CONCURRENCY`) | `ScanSemaphores::port_semaphore` |
 | Stage channels | 16–64 capacity (`scan_plan.rs`) | Bounded `tokio::sync::mpsc` backpressure |
 | ARP packet rate | 50 packets/second | Rate limiter |
-| Scan history index | 100 max | Eviction of oldest entries (`history.rs`) |
+| History view | 100 newest entries | Display limit in `commands/history.rs`. SQLite session data is retained. |
 | Scan log buffer (UI) | 200 entries | Ring buffer (remove oldest) |
 | Event channel batch interval | 200ms | `tokio::time::interval` in subscriptions |
 | IPC channel buffer | 1024 messages | `mpsc::channel(1024)` |

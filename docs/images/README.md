@@ -1,18 +1,18 @@
 # NetSentinel Screenshot Manifest
 
-This directory contains screenshots and visual assets for NetSentinel documentation. Images listed here are placeholders until real screenshots are captured from a running build.
+This directory contains placeholders for screenshots to capture from a running NetSentinel build.
 
 ## Placeholder Files
 
 | File | Description | Status |
 |------|-------------|--------|
-| `dashboard.png` | Dashboard view with system/network info and privilege status | Placeholder |
-| `scan-view.png` | Scan page with controls, device table, and log panel | Placeholder |
-| `findings.png` | Findings view or device detail panel with ports, CVEs, and audit findings | Placeholder |
-| `report-html.png` | Generated HTML report preview | Placeholder |
-| `report-pdf.png` | Generated PDF report preview or export output | Placeholder |
-| `baseline-diff.png` | Baseline comparison showing new, removed, and changed hosts | Placeholder |
-| `topology.png` | Network topology visualization | Placeholder |
+| `dashboard.png.placeholder` | Dashboard view with system/network info and privilege status | Placeholder |
+| `scan-view.png.placeholder` | Scan page with controls, device table, and log panel | Placeholder |
+| `findings.png.placeholder` | Findings view or device detail panel with ports, CVEs, and audit findings | Placeholder |
+| `report-html.png.placeholder` | Generated HTML report preview | Placeholder |
+| `report-pdf.png.placeholder` | Generated PDF report preview or export output | Placeholder |
+| `baseline-diff.png.placeholder` | Baseline comparison showing new, removed, and changed hosts | Placeholder |
+| `topology.png.placeholder` | Network topology visualization | Placeholder |
 
 ## Capturing Screenshots
 

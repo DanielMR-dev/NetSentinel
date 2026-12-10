@@ -35,8 +35,8 @@ pub enum AppEvent {
         device_count: u32,
         duration_ms: u64,
         status: String,
-        /// Snapshot of discovered devices at completion, used for automatic
-        /// history persistence.
+        error_message: Option<String>,
+        /// Snapshot of the device results committed to the scan store.
         devices: Vec<Device>,
     },
 

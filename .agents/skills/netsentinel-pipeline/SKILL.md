@@ -1,6 +1,6 @@
 ---
 name: netsentinel-pipeline
-description: Use for NetSentinel feature work or bug fixes that must run Plan -> Developer -> Reviewer.
+description: Use for NetSentinel feature work or bug fixes that must run Plan → Developer → Reviewer.
 ---
 
 # NetSentinel Pipeline

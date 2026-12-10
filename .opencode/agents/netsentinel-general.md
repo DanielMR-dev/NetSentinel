@@ -38,7 +38,7 @@ To guide the sub-agents and verify their work, you maintain a complete understan
 ### UI & Architecture (Frontend GUI)
 
 - **Elm Architecture**: Enforce strict separation of UI state (Model), the state mutation message handlers (`update`), and pure layout rendering (`view`).
-- **Non-Blocking UI Streams**: Integrate backend async events using Iced `Command::perform` (one-off) and channel-based `Subscription`s (streams).
+- **Non-Blocking UI Streams**: Integrate backend async events using Iced `Task::perform` (one-off) and channel-based `Subscription`s (streams).
 - **Responsive Layouts & Styling**: Utilize layout macros (`row!`, `column!`, `container!`) wrapped in `Scrollable` where appropriate. Never hardcode colors; use custom themes and styling appearance sheets.
 
 ---
@@ -65,7 +65,7 @@ When you receive a request, you must execute the following pipeline:
   4. **Async Execution & Concurrency Design**:
      - Plan all network scanning, file I/O, and database queries asynchronously using `tokio` (or wrapping in `tokio::task::spawn_blocking` if synchronous crates are used).
      - **Concurrency Control**: Detail how to scan IP/port ranges concurrently (e.g., using `tokio::task::spawn` or futures streams with `.buffer_unordered`) while restricting active file descriptors or packet rate limits using a `Semaphore` (e.g. ARP rate limit <= 50 pkt/s, TCP connections <= 1000).
-     - **Async GUI Integration**: Design the integration via Iced's `Command::perform` (for one-off async actions like saving settings) and `subscription::channel` or `Subscription::run` (for long-running background tasks streaming progress events like active network discovery).
+     - **Async GUI Integration**: Design the integration via Iced's `Task::perform` (for one-off async actions like saving settings) and `Subscription::run_with_id` with `iced::stream::channel` (for long-running background tasks streaming progress events like active network discovery).
   5. **Error Handling & Permissions**:
      - Define custom variants on the project-wide `ScanError` enum mapping IO, db, or socket errors.
      - Plan OS privilege checks (e.g. checking raw socket capability on Linux/Windows before starting ARP/ICMP sweeps) and design fallback paths.

@@ -4,7 +4,9 @@
 //! blocking methods stay private so callers cannot accidentally run database
 //! I/O on the GUI or async executor path.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -15,8 +17,10 @@ use crate::types::{
     FindingSource, FindingStatus, Port, PortState, TriageSnapshot,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_PAGE_LIMIT: u32 = 500;
+const HISTORY_VISIBILITY_KEY: &str = "history_visible";
+static INITIALIZATION_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -164,11 +168,129 @@ impl ScanStore {
 
     pub async fn create_scan_session(&self, session: ScanSession) -> Result<String, ScanError> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.create_session_blocking(&session))
+        tokio::task::spawn_blocking(move || store.create_session_blocking(&session, false))
             .await
             .map_err(|e| {
                 ScanError::ScanStoreError(format!("Scan session create task failed: {}", e))
             })?
+    }
+
+    /// Create a session that is immediately available in the scan history.
+    pub(crate) async fn create_history_session(
+        &self,
+        session: ScanSession,
+    ) -> Result<String, ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.create_session_blocking(&session, true))
+            .await
+            .map_err(history_task_error)?
+    }
+
+    /// Replace one device and its results, returning the committed session device count.
+    pub(crate) async fn persist_device_snapshot(
+        &self,
+        scan_id: String,
+        device: Device,
+        scanned_hosts: u32,
+    ) -> Result<u32, ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.persist_device_snapshot_blocking(&scan_id, &device, scanned_hosts)
+        })
+        .await
+        .map_err(history_task_error)?
+    }
+
+    /// Commit the terminal status and progress of a session in one transaction.
+    pub(crate) async fn finalize_history_session(
+        &self,
+        scan_id: String,
+        status: ScanSessionStatus,
+        scanned_hosts: u32,
+        duration_ms: u64,
+        error_message: Option<String>,
+    ) -> Result<u32, ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.finalize_history_session_blocking(
+                &scan_id,
+                status,
+                scanned_hosts,
+                duration_ms,
+                error_message.as_deref(),
+            )
+        })
+        .await
+        .map_err(history_task_error)?
+    }
+
+    pub(crate) async fn list_history_sessions(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ScanSessionSummary>, ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.list_history_sessions_blocking(limit))
+            .await
+            .map_err(history_task_error)?
+    }
+
+    /// Identify legacy entries whose history visibility is managed by SQLite.
+    pub(crate) async fn managed_history_ids(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<HashSet<String>, ScanError> {
+        if ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.initialize_blocking()?;
+            let conn = store.open_connection()?;
+            let ids_json = serde_json::to_string(&ids)?;
+            let mut stmt = conn.prepare(
+                "SELECT scan_id FROM scan_metadata
+                 WHERE key = ?1 AND scan_id IN (SELECT value FROM json_each(?2))",
+            )?;
+            let rows =
+                stmt.query_map(params![HISTORY_VISIBILITY_KEY, ids_json], |row| row.get(0))?;
+            rows.collect::<Result<HashSet<_>, _>>()
+                .map_err(ScanError::from)
+        })
+        .await
+        .map_err(history_task_error)?
+    }
+
+    /// Remove the entry from the history view while retaining its scan results.
+    pub(crate) async fn hide_history_session(&self, scan_id: String) -> Result<bool, ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.initialize_blocking()?;
+            let conn = store.open_connection()?;
+            let affected = conn.execute(
+                "UPDATE scan_metadata SET value_json = 'false' WHERE key = ?1 AND scan_id = ?2",
+                params![HISTORY_VISIBILITY_KEY, scan_id],
+            )?;
+            Ok(affected != 0)
+        })
+        .await
+        .map_err(history_task_error)?
+    }
+
+    /// Clear the history view while retaining scan results.
+    pub(crate) async fn clear_history_sessions(&self) -> Result<(), ScanError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.initialize_blocking()?;
+            let conn = store.open_connection()?;
+            conn.execute(
+                "UPDATE scan_metadata SET value_json = 'false' WHERE key = ?1 AND value_json = 'true'",
+                [HISTORY_VISIBILITY_KEY],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(history_task_error)?
     }
 
     /// Upsert device metadata and snapshot.
@@ -355,14 +477,36 @@ impl ScanStore {
 
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         Ok(conn)
     }
 
     fn initialize_blocking(&self) -> Result<(), ScanError> {
-        let conn = self.open_connection()?;
-        conn.execute_batch(
+        // Concurrent first-use calls (history, triage, or a scan) share the WAL
+        // transition. SQLite can return BUSY immediately during this transition.
+        let _initializing = INITIALIZATION_LOCK.lock().map_err(|_| {
+            ScanError::ScanStoreError("Scan store initialization was interrupted".to_string())
+        })?;
+        let mut conn = self.open_connection()?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(ScanError::ScanStoreError(format!(
+                "Unsupported scan store schema version {}",
+                version
+            )));
+        }
+
+        let journal_mode: String =
+            conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if journal_mode != "wal" {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        if version == SCHEMA_VERSION {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS scan_sessions (
                 id TEXT PRIMARY KEY,
                 cidr TEXT NOT NULL,
@@ -477,6 +621,8 @@ impl ScanStore {
                 ON scan_devices(scan_id, ip);
             CREATE INDEX IF NOT EXISTS idx_scan_findings_scan_id
                 ON scan_findings(scan_id, severity);
+            CREATE INDEX IF NOT EXISTS idx_scan_findings_device
+                ON scan_findings(scan_id, device_ip);
             CREATE INDEX IF NOT EXISTS idx_scan_services_scan_id
                 ON scan_services(scan_id, device_ip);
             CREATE INDEX IF NOT EXISTS idx_scan_web_audits_scan_id
@@ -484,18 +630,24 @@ impl ScanStore {
         )
         .map_err(|e| ScanError::ScanStoreError(format!("Failed to initialize schema: {}", e)))?;
 
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         Ok(())
     }
 
-    fn create_session_blocking(&self, session: &ScanSession) -> Result<String, ScanError> {
+    fn create_session_blocking(
+        &self,
+        session: &ScanSession,
+        show_in_history: bool,
+    ) -> Result<String, ScanError> {
         self.initialize_blocking()?;
-        let conn = self.open_connection()?;
+        let mut conn = self.open_connection()?;
+        let tx = conn.transaction()?;
         let config_json = serde_json::to_string(&session.config).map_err(|e| {
             ScanError::SerializationError(format!("Failed to serialize scan config: {}", e))
         })?;
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO scan_sessions
                 (id, cidr, status, total_hosts, scanned_hosts, device_count, finding_count,
                  config_json, started_at, updated_at)
@@ -511,7 +663,137 @@ impl ScanStore {
         )
         .map_err(|e| ScanError::ScanStoreError(format!("Failed to create scan session: {}", e)))?;
 
+        if show_in_history {
+            tx.execute(
+                "INSERT INTO scan_metadata (scan_id, key, value_json) VALUES (?1, ?2, 'true')",
+                params![session.id, HISTORY_VISIBILITY_KEY],
+            )?;
+        }
+        tx.commit()?;
         Ok(session.id.clone())
+    }
+
+    fn persist_device_snapshot_blocking(
+        &self,
+        scan_id: &str,
+        device: &Device,
+        scanned_hosts: u32,
+    ) -> Result<u32, ScanError> {
+        if device
+            .findings
+            .iter()
+            .any(|finding| finding.ip != device.ip)
+        {
+            return Err(ScanError::ScanStoreError(format!(
+                "Device snapshot contains a finding for a different host: {}",
+                device.ip
+            )));
+        }
+
+        let mut conn = self.open_connection()?;
+        let tx = conn.transaction()?;
+        Self::upsert_device_on_connection(&tx, scan_id, device)?;
+
+        tx.execute(
+            "DELETE FROM scan_ports WHERE scan_id = ?1 AND device_ip = ?2",
+            params![scan_id, device.ip],
+        )?;
+        tx.execute(
+            "DELETE FROM scan_findings WHERE scan_id = ?1 AND device_ip = ?2",
+            params![scan_id, device.ip],
+        )?;
+        for port in &device.ports {
+            Self::upsert_port_on_connection(&tx, scan_id, &device.ip, port)?;
+        }
+        for finding in &device.findings {
+            upsert_finding_on_connection(&tx, scan_id, finding, false)?;
+        }
+        refresh_device_counts(&tx, scan_id, &device.ip)?;
+        refresh_session_counts(&tx, scan_id)?;
+        let count = tx
+            .query_row(
+                "UPDATE scan_sessions
+                 SET scanned_hosts = MAX(scanned_hosts, MIN(total_hosts, ?2))
+                 WHERE id = ?1 AND status = 'running'
+                 RETURNING device_count",
+                params![scan_id, scanned_hosts],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| {
+                ScanError::ScanStoreError(format!(
+                    "Failed to commit device to running session '{}': {}",
+                    scan_id, e
+                ))
+            })?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    fn finalize_history_session_blocking(
+        &self,
+        scan_id: &str,
+        status: ScanSessionStatus,
+        scanned_hosts: u32,
+        duration_ms: u64,
+        error_message: Option<&str>,
+    ) -> Result<u32, ScanError> {
+        if status == ScanSessionStatus::Running {
+            return Err(ScanError::ScanStoreError(
+                "Cannot finalize a session with the running status".to_string(),
+            ));
+        }
+
+        let mut conn = self.open_connection()?;
+        let tx = conn.transaction()?;
+        refresh_session_counts(&tx, scan_id)?;
+        let count = tx
+            .query_row(
+                "UPDATE scan_sessions
+                 SET status = ?2, scanned_hosts = MAX(scanned_hosts, MIN(total_hosts, ?3)),
+                     completed_at = ?4, updated_at = ?4, duration_ms = ?5, error_message = ?6
+                 WHERE id = ?1 AND status = 'running'
+                 RETURNING device_count",
+                params![
+                    scan_id,
+                    status.as_str(),
+                    scanned_hosts,
+                    chrono::Utc::now().timestamp(),
+                    duration_ms,
+                    error_message,
+                ],
+                |row| row.get::<_, u32>(0),
+            )
+            .map_err(|e| {
+                ScanError::ScanStoreError(format!(
+                    "Failed to finalize running session '{}': {}",
+                    scan_id, e
+                ))
+            })?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    fn list_history_sessions_blocking(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ScanSessionSummary>, ScanError> {
+        self.initialize_blocking()?;
+        let conn = self.open_connection()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.cidr, s.status, s.total_hosts, s.scanned_hosts, s.device_count,
+                    s.finding_count, s.started_at, s.updated_at, s.completed_at, s.duration_ms,
+                    s.error_message
+             FROM scan_sessions s
+             JOIN scan_metadata m ON m.scan_id = s.id
+             WHERE m.key = ?1 AND m.value_json = 'true'
+             ORDER BY COALESCE(s.completed_at, s.started_at) DESC, s.id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![HISTORY_VISIBILITY_KEY, clamp_limit(limit)],
+            read_scan_session_summary,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(ScanError::from)
     }
 
     fn upsert_device_blocking(&self, scan_id: &str, device: &Device) -> Result<(), ScanError> {
@@ -520,6 +802,19 @@ impl ScanStore {
             ScanError::ScanStoreError(format!("Failed to start device transaction: {}", e))
         })?;
 
+        Self::upsert_device_on_connection(&tx, scan_id, device)?;
+        refresh_session_counts(&tx, scan_id)?;
+        tx.commit().map_err(|e| {
+            ScanError::ScanStoreError(format!("Failed to commit device transaction: {}", e))
+        })?;
+        Ok(())
+    }
+
+    fn upsert_device_on_connection(
+        conn: &Connection,
+        scan_id: &str,
+        device: &Device,
+    ) -> Result<(), ScanError> {
         let now = chrono::Utc::now().timestamp();
         let device_json = serde_json::to_string(device).map_err(|e| {
             ScanError::SerializationError(format!("Failed to serialize device: {}", e))
@@ -535,25 +830,23 @@ impl ScanStore {
         )?;
         let finding_count = usize_to_u32(device.findings.len(), "finding count")?;
 
-        // Upsert only the device-level metadata and snapshot. Ports and findings
-        // are managed through standalone upsert_port / insert_finding calls.
-        tx.execute(
+        conn.execute(
             "INSERT INTO scan_devices
-                (scan_id, ip, mac, hostname, vendor, os, status, port_count, open_port_count,
-                 finding_count, last_seen, device_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT(scan_id, ip) DO UPDATE SET
-                mac = excluded.mac,
-                hostname = excluded.hostname,
-                vendor = excluded.vendor,
-                os = excluded.os,
-                status = excluded.status,
-                port_count = excluded.port_count,
-                open_port_count = excluded.open_port_count,
-                finding_count = excluded.finding_count,
-                last_seen = excluded.last_seen,
-                device_json = excluded.device_json,
-                updated_at = excluded.updated_at",
+                    (scan_id, ip, mac, hostname, vendor, os, status, port_count, open_port_count,
+                     finding_count, last_seen, device_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(scan_id, ip) DO UPDATE SET
+                    mac = excluded.mac,
+                    hostname = excluded.hostname,
+                    vendor = excluded.vendor,
+                    os = excluded.os,
+                    status = excluded.status,
+                    port_count = excluded.port_count,
+                    open_port_count = excluded.open_port_count,
+                    finding_count = excluded.finding_count,
+                    last_seen = excluded.last_seen,
+                    device_json = excluded.device_json,
+                    updated_at = excluded.updated_at",
             params![
                 scan_id,
                 device.ip,
@@ -572,10 +865,6 @@ impl ScanStore {
         )
         .map_err(|e| ScanError::ScanStoreError(format!("Failed to upsert scan device: {}", e)))?;
 
-        refresh_session_counts(&tx, scan_id)?;
-        tx.commit().map_err(|e| {
-            ScanError::ScanStoreError(format!("Failed to commit device transaction: {}", e))
-        })?;
         Ok(())
     }
 
@@ -592,17 +881,32 @@ impl ScanStore {
 
         ensure_device_exists(&tx, scan_id, device_ip)?;
 
+        Self::upsert_port_on_connection(&tx, scan_id, device_ip, port)?;
+        refresh_device_counts(&tx, scan_id, device_ip)?;
+        refresh_session_counts(&tx, scan_id)?;
+        tx.commit().map_err(|e| {
+            ScanError::ScanStoreError(format!("Failed to commit port transaction: {}", e))
+        })?;
+        Ok(())
+    }
+
+    fn upsert_port_on_connection(
+        conn: &Connection,
+        scan_id: &str,
+        device_ip: &str,
+        port: &Port,
+    ) -> Result<(), ScanError> {
         let port_json = serde_json::to_string(port).map_err(|e| {
             ScanError::SerializationError(format!("Failed to serialize port: {}", e))
         })?;
-        tx.execute(
+        conn.execute(
             "INSERT INTO scan_ports
-                (scan_id, device_ip, number, protocol, service, state, port_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(scan_id, device_ip, number, protocol) DO UPDATE SET
-                service = excluded.service,
-                state = excluded.state,
-                port_json = excluded.port_json",
+                    (scan_id, device_ip, number, protocol, service, state, port_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(scan_id, device_ip, number, protocol) DO UPDATE SET
+                    service = excluded.service,
+                    state = excluded.state,
+                    port_json = excluded.port_json",
             params![
                 scan_id,
                 device_ip,
@@ -615,11 +919,6 @@ impl ScanStore {
         )
         .map_err(|e| ScanError::ScanStoreError(format!("Failed to upsert scan port: {}", e)))?;
 
-        refresh_device_counts(&tx, scan_id, device_ip)?;
-        refresh_session_counts(&tx, scan_id)?;
-        tx.commit().map_err(|e| {
-            ScanError::ScanStoreError(format!("Failed to commit port transaction: {}", e))
-        })?;
         Ok(())
     }
 
@@ -630,7 +929,7 @@ impl ScanStore {
         })?;
 
         ensure_device_exists(&tx, scan_id, &finding.ip)?;
-        upsert_finding_on_connection(&tx, scan_id, finding)?;
+        upsert_finding_on_connection(&tx, scan_id, finding, true)?;
         merge_finding_into_device_snapshot(&tx, scan_id, finding)?;
         refresh_device_counts(&tx, scan_id, &finding.ip)?;
         refresh_session_counts(&tx, scan_id)?;
@@ -679,10 +978,11 @@ impl ScanStore {
         duration_ms: Option<u64>,
         error_message: Option<&str>,
     ) -> Result<(), ScanError> {
-        let conn = self.open_connection()?;
-        refresh_session_counts(&conn, scan_id)?;
+        let mut conn = self.open_connection()?;
+        let tx = conn.transaction()?;
+        refresh_session_counts(&tx, scan_id)?;
         let now = chrono::Utc::now().timestamp();
-        let rows = conn
+        let rows = tx
             .execute(
                 "UPDATE scan_sessions
                  SET status = ?2, completed_at = ?3, duration_ms = ?4,
@@ -706,6 +1006,7 @@ impl ScanStore {
                 scan_id
             )));
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -731,26 +1032,7 @@ impl ScanStore {
             })?;
 
         let rows = stmt
-            .query_map(params![limit, offset], |row| {
-                let status: String = row.get(2)?;
-                let duration_ms: Option<i64> = row.get(10)?;
-                Ok(ScanSessionSummary {
-                    id: row.get(0)?,
-                    cidr: row.get(1)?,
-                    status: ScanSessionStatus::from_str(&status).map_err(to_sql_error)?,
-                    total_hosts: i64_to_u32(row.get(3)?, "total hosts").map_err(to_sql_error)?,
-                    scanned_hosts: i64_to_u32(row.get(4)?, "scanned hosts")
-                        .map_err(to_sql_error)?,
-                    device_count: i64_to_u32(row.get(5)?, "device count").map_err(to_sql_error)?,
-                    finding_count: i64_to_u32(row.get(6)?, "finding count")
-                        .map_err(to_sql_error)?,
-                    started_at: row.get(7)?,
-                    updated_at: row.get(8)?,
-                    completed_at: row.get(9)?,
-                    duration_ms: duration_ms.and_then(|value| u64::try_from(value).ok()),
-                    error_message: row.get(11)?,
-                })
-            })
+            .query_map(params![limit, offset], read_scan_session_summary)
             .map_err(|e| ScanError::ScanStoreError(format!("Failed to list sessions: {}", e)))?;
 
         let mut items = Vec::new();
@@ -775,14 +1057,15 @@ impl ScanStore {
         offset: u32,
     ) -> Result<Page<StoredDeviceSummary>, ScanError> {
         self.initialize_blocking()?;
-        let conn = self.open_connection()?;
+        let mut conn = self.open_connection()?;
+        let tx = conn.transaction()?;
         let limit = clamp_limit(limit);
         let total = count_rows(
-            &conn,
+            &tx,
             "SELECT COUNT(*) FROM scan_devices WHERE scan_id = ?1",
             params![scan_id],
         )?;
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
                 "SELECT scan_id, ip, mac, hostname, vendor, os, status, port_count,
                         open_port_count, finding_count, last_seen
@@ -832,9 +1115,10 @@ impl ScanStore {
 
     fn get_device_blocking(&self, scan_id: &str, ip: &str) -> Result<Option<Device>, ScanError> {
         self.initialize_blocking()?;
-        let conn = self.open_connection()?;
+        let mut conn = self.open_connection()?;
+        let tx = conn.transaction()?;
 
-        let device_json: Option<String> = conn
+        let device_json: Option<String> = tx
             .query_row(
                 "SELECT device_json FROM scan_devices WHERE scan_id = ?1 AND ip = ?2",
                 params![scan_id, ip],
@@ -848,8 +1132,9 @@ impl ScanStore {
         };
 
         let mut device: Device = serde_json::from_str(&device_json)?;
-        device.ports = load_ports_for_device(&conn, scan_id, ip)?;
-        device.findings = load_findings_for_device(&conn, scan_id, ip)?;
+        device.ports = load_ports_for_device(&tx, scan_id, ip)?;
+        device.findings = load_findings_for_device(&tx, scan_id, ip)?;
+        tx.commit()?;
         Ok(Some(device))
     }
 
@@ -1199,12 +1484,14 @@ fn upsert_finding_on_connection(
     conn: &Connection,
     scan_id: &str,
     finding: &Finding,
+    allow_reassign: bool,
 ) -> Result<(), ScanError> {
     let finding_json = serde_json::to_string(finding).map_err(|e| {
         ScanError::SerializationError(format!("Failed to serialize finding: {}", e))
     })?;
-    conn.execute(
-        "INSERT INTO scan_findings
+    let rows = conn
+        .execute(
+            "INSERT INTO scan_findings
             (scan_id, finding_id, device_ip, source, severity, confidence, title, port,
              service, timestamp, finding_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -1217,22 +1504,30 @@ fn upsert_finding_on_connection(
             port = excluded.port,
             service = excluded.service,
             timestamp = excluded.timestamp,
-            finding_json = excluded.finding_json",
-        params![
-            scan_id,
-            finding.id,
-            finding.ip,
-            finding_source_to_str(&finding.source),
-            finding_severity_to_str(&finding.severity),
-            finding_confidence_to_str(&finding.confidence),
-            finding.title,
-            finding.port,
-            finding.service,
-            finding.timestamp,
-            finding_json,
-        ],
-    )
-    .map_err(|e| ScanError::ScanStoreError(format!("Failed to upsert scan finding: {}", e)))?;
+            finding_json = excluded.finding_json
+         WHERE scan_findings.device_ip = excluded.device_ip OR ?12",
+            params![
+                scan_id,
+                finding.id,
+                finding.ip,
+                finding_source_to_str(&finding.source),
+                finding_severity_to_str(&finding.severity),
+                finding_confidence_to_str(&finding.confidence),
+                finding.title,
+                finding.port,
+                finding.service,
+                finding.timestamp,
+                finding_json,
+                allow_reassign,
+            ],
+        )
+        .map_err(|e| ScanError::ScanStoreError(format!("Failed to upsert scan finding: {}", e)))?;
+    if rows == 0 {
+        return Err(ScanError::ScanStoreError(format!(
+            "Finding '{}' is already associated with a different device",
+            finding.id
+        )));
+    }
     Ok(())
 }
 
@@ -1329,6 +1624,29 @@ fn refresh_session_counts(conn: &Connection, scan_id: &str) -> Result<(), ScanEr
     )
     .map_err(|e| ScanError::ScanStoreError(format!("Failed to refresh scan counts: {}", e)))?;
     Ok(())
+}
+
+fn read_scan_session_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScanSessionSummary> {
+    let status: String = row.get(2)?;
+    let duration_ms: Option<i64> = row.get(10)?;
+    Ok(ScanSessionSummary {
+        id: row.get(0)?,
+        cidr: row.get(1)?,
+        status: ScanSessionStatus::from_str(&status).map_err(to_sql_error)?,
+        total_hosts: i64_to_u32(row.get(3)?, "total hosts").map_err(to_sql_error)?,
+        scanned_hosts: i64_to_u32(row.get(4)?, "scanned hosts").map_err(to_sql_error)?,
+        device_count: i64_to_u32(row.get(5)?, "device count").map_err(to_sql_error)?,
+        finding_count: i64_to_u32(row.get(6)?, "finding count").map_err(to_sql_error)?,
+        started_at: row.get(7)?,
+        updated_at: row.get(8)?,
+        completed_at: row.get(9)?,
+        duration_ms: duration_ms.and_then(|value| u64::try_from(value).ok()),
+        error_message: row.get(11)?,
+    })
+}
+
+fn history_task_error(error: tokio::task::JoinError) -> ScanError {
+    ScanError::ScanStoreError(format!("Scan persistence task failed: {}", error))
 }
 
 fn count_rows<P>(conn: &Connection, sql: &str, params: P) -> Result<u32, ScanError>
@@ -1473,6 +1791,236 @@ mod tests {
                 remediation: Some("Fix it".to_string()),
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn history_and_triage_can_load_concurrently_on_first_use() {
+        for _ in 0..12 {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            let db = store(tmp.path());
+            let (history, triage) =
+                tokio::join!(db.list_history_sessions(10), db.load_triage_snapshot());
+            assert!(history.expect("initialize history").is_empty());
+            assert!(triage
+                .expect("initialize triage")
+                .finding_statuses
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_upgrade_preserves_existing_sessions() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let db = store(tmp.path());
+        db.create_scan_session(session("legacy"))
+            .await
+            .expect("create legacy session");
+        db.open_connection()
+            .expect("open database")
+            .execute_batch("DROP INDEX idx_scan_findings_device; PRAGMA user_version = 3;")
+            .expect("recreate version 3 schema");
+
+        let reopened = store(tmp.path());
+        let sessions = reopened.list_sessions(10, 0).await.expect("upgrade store");
+        assert_eq!(sessions.items[0].id, "legacy");
+        let conn = reopened.open_connection().expect("open upgraded store");
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("read schema version");
+        assert_eq!(version, SCHEMA_VERSION);
+        let indexes = count_rows(
+            &conn,
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_scan_findings_device'",
+            [],
+        )
+        .expect("check new findings index");
+        assert_eq!(indexes, 1);
+    }
+
+    #[tokio::test]
+    async fn failed_snapshot_rolls_back_device_ports_and_progress() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let db = store(tmp.path());
+        let id = "scan-atomic".to_string();
+        db.create_history_session(session(&id))
+            .await
+            .expect("create");
+
+        assert_eq!(
+            db.persist_device_snapshot(id.clone(), device("192.168.1.10"), 1)
+                .await
+                .expect("first snapshot"),
+            1
+        );
+
+        db.open_connection()
+            .expect("open database")
+            .execute_batch(
+                "CREATE TRIGGER reject_test_finding
+                 BEFORE INSERT ON scan_findings
+                 WHEN NEW.device_ip = '192.168.1.11'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected finding write failure');
+                 END;",
+            )
+            .expect("install test trigger");
+
+        let error = db
+            .persist_device_snapshot(id.clone(), device("192.168.1.11"), 2)
+            .await
+            .expect_err("second snapshot must roll back")
+            .to_string();
+        assert!(error.contains("injected finding write failure"));
+        let running = db.list_history_sessions(10).await.expect("running summary");
+        assert_eq!(running[0].scanned_hosts, 1);
+
+        assert_eq!(
+            db.finalize_history_session(
+                id.clone(),
+                ScanSessionStatus::Error,
+                2,
+                42,
+                Some(error.clone())
+            )
+            .await
+            .expect("finalize with error"),
+            1
+        );
+
+        let reopened = store(tmp.path());
+        let history = reopened
+            .list_history_sessions(10)
+            .await
+            .expect("reopen history");
+        assert_eq!(history.len(), 1);
+        let record = &history[0];
+        assert_eq!(record.status, ScanSessionStatus::Error);
+        assert_eq!(record.device_count, 1);
+        assert_eq!(record.finding_count, 1);
+        assert_eq!(record.scanned_hosts, 2);
+        assert_eq!(record.duration_ms, Some(42));
+        assert_eq!(record.error_message.as_deref(), Some(error.as_str()));
+
+        let devices = reopened
+            .list_devices_page(id.clone(), 10, 0)
+            .await
+            .expect("devices");
+        assert_eq!(devices.total, 1);
+        assert_eq!(devices.items[0].ip, "192.168.1.10");
+        assert_eq!(devices.items[0].open_port_count, 1);
+        assert!(reopened
+            .get_device(id, "192.168.1.11".into())
+            .await
+            .expect("read rejected device")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn replay_replaces_children_and_terminal_sessions_reject_new_snapshots() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let db = store(tmp.path());
+        let id = "scan-replay".to_string();
+        let ip = "192.168.1.10";
+        db.create_history_session(session(&id))
+            .await
+            .expect("create");
+
+        let mut host = device(ip);
+        for _ in 0..2 {
+            assert_eq!(
+                db.persist_device_snapshot(id.clone(), host.clone(), 10)
+                    .await
+                    .expect("persist identical snapshot"),
+                1
+            );
+        }
+        host.ports.clear();
+        host.findings.clear();
+        db.persist_device_snapshot(id.clone(), host, 9)
+            .await
+            .expect("replace child rows");
+        let page = db
+            .list_devices_page(id.clone(), 10, 0)
+            .await
+            .expect("devices");
+        assert_eq!(page.items[0].port_count, 0);
+        assert_eq!(page.items[0].finding_count, 0);
+        let found = db
+            .list_findings_page(id.clone(), None, 10, 0)
+            .await
+            .expect("findings");
+        assert_eq!(found.total, 0);
+
+        db.finalize_history_session(id.clone(), ScanSessionStatus::Cancelled, 9, 42, None)
+            .await
+            .expect("finalize");
+        assert!(db
+            .persist_device_snapshot(id.clone(), device(ip), 11)
+            .await
+            .is_err());
+        let device = db
+            .get_device(id, ip.into())
+            .await
+            .expect("read device")
+            .expect("device");
+        assert!(device.ports.is_empty());
+        assert!(device.findings.is_empty());
+        let history = db.list_history_sessions(10).await.expect("history");
+        assert_eq!(history[0].scanned_hosts, 10);
+        assert_eq!(history[0].status, ScanSessionStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn history_visibility_does_not_change_session_storage() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let db = store(tmp.path());
+        db.create_scan_session(session("legacy"))
+            .await
+            .expect("create legacy");
+        db.create_history_session(session("visible"))
+            .await
+            .expect("create visible");
+        db.create_history_session(session("hide"))
+            .await
+            .expect("create to hide");
+
+        assert_eq!(
+            db.list_history_sessions(10).await.expect("history").len(),
+            2
+        );
+        assert!(db.hide_history_session("hide".into()).await.expect("hide"));
+        assert!(!db
+            .hide_history_session("legacy".into())
+            .await
+            .expect("hide legacy"));
+        let history = db
+            .list_history_sessions(10)
+            .await
+            .expect("history after hide");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, "visible");
+        let managed = db
+            .managed_history_ids(vec!["legacy".into(), "hide".into(), "visible".into()])
+            .await
+            .expect("identify managed sessions, including hidden ones");
+        assert_eq!(managed, HashSet::from(["hide".into(), "visible".into()]));
+
+        db.clear_history_sessions().await.expect("clear");
+        assert!(db
+            .list_history_sessions(10)
+            .await
+            .expect("history after clear")
+            .is_empty());
+        assert_eq!(
+            db.list_sessions(10, 0).await.expect("all sessions").total,
+            3
+        );
+        db.create_history_session(session("new"))
+            .await
+            .expect("create after clear");
+        let history = db.list_history_sessions(10).await.expect("new history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, "new");
     }
 
     #[tokio::test]
@@ -1798,7 +2346,10 @@ mod tests {
         let store = store(tmp.path());
 
         store
-            .set_finding_status("cve:192-168-1-10:22:cve-2026-0001".to_string(), FindingStatus::AcceptedRisk)
+            .set_finding_status(
+                "cve:192-168-1-10:22:cve-2026-0001".to_string(),
+                FindingStatus::AcceptedRisk,
+            )
             .await
             .expect("set finding status");
         store
@@ -1825,7 +2376,10 @@ mod tests {
                 .copied(),
             Some(FindingStatus::AcceptedRisk)
         );
-        assert_eq!(snapshot.known_devices.get("192.168.1.10").copied(), Some(false));
+        assert_eq!(
+            snapshot.known_devices.get("192.168.1.10").copied(),
+            Some(false)
+        );
         assert_eq!(
             snapshot.host_notes.get("192.168.1.10").map(String::as_str),
             Some("Bastion host")

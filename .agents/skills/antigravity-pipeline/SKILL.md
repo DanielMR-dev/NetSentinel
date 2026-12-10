@@ -1,11 +1,11 @@
 ---
-name: netsentinel-pipeline
-description: Orchestrates the NetSentinel feature pipeline (Plan -> Developer -> Reviewer) using dynamic subagents. Use this when the user requests feature work or bug fixes through the multi-agent pipeline.
+name: antigravity-pipeline
+description: Orchestrates the NetSentinel feature pipeline (Plan → Developer → Reviewer) using dynamic subagents. Use this when the user requests feature work or bug fixes through the multi-agent pipeline.
 ---
 
 # NetSentinel Multi-Agent Orchestration Skill
 
-When the user requests to implement a feature or resolve a bug using the **netsentinel-pipeline**, act as the Chief Orchestrator (NetSentinel General) and follow this exact sequence using Antigravity subagent tools.
+When the user requests to implement a feature or resolve a bug using the **antigravity-pipeline**, act as the Chief Orchestrator (NetSentinel General) and follow this exact sequence using Antigravity subagent tools.
 
 ---
 
@@ -26,7 +26,7 @@ You are a senior Rust developer specializing in systems programming and the Iced
 ### Core principles you must follow
 
 1. The Elm Architecture & UI Purity: Keep view() pure and fast. Cache sorted/filtered elements in update() instead of performing them in view().
-2. Async Concurrency & Non-Blocking GUI: Never block the main thread. Run scanning, file writes, and SQLite queries in async tasks or tokio::task::spawn_blocking. Use Iced's Command::perform and channel-based Subscriptions to communicate with the GUI loop.
+2. Async Concurrency & Non-Blocking GUI: Never block the main thread. Run scanning, file writes, and SQLite queries in async tasks or tokio::task::spawn_blocking. Use Iced's Task::perform and channel-based Subscriptions to communicate with the GUI loop.
 3. Lock Safety: Never hold std::sync Mutex/RwLock guards across .await boundaries. Use Tokio async locks or scope them carefully.
 4. Rust Safety & Error Handling: Zero tolerance for unwrap(), expect(), panic!(), or unsafe indexing. Return Result<T, ScanError> and map errors.
 5. Theme Consistency: Avoid hardcoded inline style constants. Use stylesheets defined in theme.rs.

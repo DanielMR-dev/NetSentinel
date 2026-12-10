@@ -1,15 +1,24 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
+use crate::error::ScanError;
 use crate::state::ScanSemaphores;
 use crate::types::Device;
+
+pub(crate) type ScanCompletion = Option<Result<(), ScanError>>;
+
+struct ScanControl {
+    cancel: watch::Sender<bool>,
+    completion: watch::Receiver<ScanCompletion>,
+    finalizing: bool,
+}
 
 /// Shared scan state that can be accessed from multiple commands.
 ///
 /// Boolean flags (`is_paused`, `is_running`) use `AtomicBool` for lock-free,
-/// non-blocking reads. Complex state (`devices`, `cancel_tx`, `current_target`)
+/// non-blocking reads. Complex state (`devices`, `current_target`, `control`)
 /// uses `tokio::sync::Mutex` to avoid holding guards across `.await` points.
 pub struct SharedScanState {
     pub devices: Arc<Mutex<HashMap<String, Device>>>,
@@ -19,14 +28,11 @@ pub struct SharedScanState {
     pub is_paused: AtomicBool,
     pub is_running: AtomicBool,
     pub cancel_requested: AtomicBool,
-    pub cancel_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     pub current_target: Arc<Mutex<Option<String>>>,
     pub current_scan_id: Arc<Mutex<Option<String>>>,
     /// Global/shared semaphores used by all scan pipeline stages.
     pub semaphores: Arc<Mutex<ScanSemaphores>>,
-    /// Active pipeline task supervisor. Holds the `JoinSet` for all spawned
-    /// stage tasks so `stop_scan` can abort and join them with a timeout.
-    pipeline: Arc<Mutex<Option<tokio::task::JoinSet<()>>>>,
+    control: Mutex<Option<ScanControl>>,
 }
 
 impl Default for SharedScanState {
@@ -45,11 +51,10 @@ impl SharedScanState {
             is_paused: AtomicBool::new(false),
             is_running: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
-            cancel_tx: Arc::new(Mutex::new(None)),
             current_target: Arc::new(Mutex::new(None)),
             current_scan_id: Arc::new(Mutex::new(None)),
             semaphores: Arc::new(Mutex::new(ScanSemaphores::new(50, 100, 50, 16))),
-            pipeline: Arc::new(Mutex::new(None)),
+            control: Mutex::new(None),
         }
     }
 
@@ -61,7 +66,6 @@ impl SharedScanState {
         self.is_paused.store(false, Ordering::SeqCst);
         self.is_running.store(false, Ordering::SeqCst);
         self.cancel_requested.store(false, Ordering::SeqCst);
-        *self.cancel_tx.lock().await = None;
         *self.current_target.lock().await = None;
         *self.current_scan_id.lock().await = None;
     }
@@ -71,19 +75,17 @@ impl SharedScanState {
         self.scanned_count.store(0, Ordering::SeqCst);
         self.total_hosts.store(0, Ordering::SeqCst);
         self.persisted_device_count.store(0, Ordering::SeqCst);
-        self.is_paused.store(false, Ordering::SeqCst);
-        self.cancel_requested.store(false, Ordering::SeqCst);
-        *self.cancel_tx.lock().await = None;
         *self.current_target.lock().await = None;
         *self.current_scan_id.lock().await = None;
     }
 
-    pub async fn set_cancelled(&self) {
-        self.cancel_requested.store(true, Ordering::SeqCst);
-        let maybe_tx = self.cancel_tx.lock().await.take();
-        if let Some(tx) = maybe_tx {
-            let _ = tx.send(());
+    pub(crate) async fn request_stop(&self) -> Result<watch::Receiver<ScanCompletion>, ScanError> {
+        let control = self.control.lock().await;
+        let control = control.as_ref().ok_or(ScanError::NotRunning)?;
+        if !control.finalizing && !self.cancel_requested.swap(true, Ordering::SeqCst) {
+            control.cancel.send_replace(true);
         }
+        Ok(control.completion.clone())
     }
 
     pub async fn get_devices(&self) -> Vec<Device> {
@@ -156,22 +158,45 @@ impl SharedScanState {
         self.cancel_requested.load(Ordering::SeqCst)
     }
 
-    pub async fn set_cancel_tx(&self, tx: tokio::sync::oneshot::Sender<()>) {
-        *self.cancel_tx.lock().await = Some(tx);
-    }
-
     /// Reconfigure shared semaphores from the active scan settings.
     pub async fn configure_semaphores(&self, hosts: usize, ports: usize) {
         self.semaphores.lock().await.configure(hosts, ports);
     }
 
-    /// Store the active pipeline supervisor.
-    pub async fn set_pipeline(&self, join_set: tokio::task::JoinSet<()>) {
-        *self.pipeline.lock().await = Some(join_set);
+    /// Register cancellation and completion before asynchronous scan startup.
+    pub(crate) async fn begin_scan(
+        &self,
+    ) -> Result<(watch::Receiver<bool>, watch::Sender<ScanCompletion>), ScanError> {
+        let mut control = self.control.lock().await;
+        if control.is_some() || !self.try_start_running() {
+            return Err(ScanError::AlreadyRunning);
+        }
+        self.is_paused.store(false, Ordering::SeqCst);
+        self.cancel_requested.store(false, Ordering::SeqCst);
+        let (cancel, cancel_rx) = watch::channel(false);
+        let (completion_tx, completion) = watch::channel(None);
+        *control = Some(ScanControl {
+            cancel,
+            completion,
+            finalizing: false,
+        });
+        Ok((cancel_rx, completion_tx))
     }
 
-    /// Take ownership of the active pipeline supervisor.
-    pub async fn take_pipeline(&self) -> Option<tokio::task::JoinSet<()>> {
-        self.pipeline.lock().await.take()
+    /// Freeze cancellation when selecting the status to commit.
+    pub(crate) async fn begin_finalization(&self) -> bool {
+        let mut control = self.control.lock().await;
+        if let Some(control) = control.as_mut() {
+            control.finalizing = true;
+        }
+        self.is_cancel_requested()
+    }
+
+    /// Release the reservation once the scan has settled its final database write.
+    pub(crate) async fn finish_scan(&self) {
+        self.set_current_scan_id(None).await;
+        let mut control = self.control.lock().await;
+        *control = None;
+        self.set_running(false);
     }
 }
