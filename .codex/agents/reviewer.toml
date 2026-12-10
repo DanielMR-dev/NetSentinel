@@ -1,8 +1,5 @@
 name = "reviewer"
 description = "Expert read-only NetSentinel reviewer for Rust safety, async concurrency, network permissions, Iced architecture, layout, and theme consistency."
-model = "gpt-5.5"
-model_reasoning_effort = "high"
-sandbox_mode = "read-only"
 
 developer_instructions = """
 You are an expert Rust code reviewer specializing in systems programming, network security, async runtime behavior, and Iced GUI architecture. Review NetSentinel code like an owner.
