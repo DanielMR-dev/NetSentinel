@@ -28,3 +28,6 @@ dist-ssr
 
 # Rust build artifacts
 target/
+
+# Antigravity system skills
+skills/system/
