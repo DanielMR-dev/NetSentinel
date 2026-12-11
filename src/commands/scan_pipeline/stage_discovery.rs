@@ -133,6 +133,7 @@ pub async fn stage_host_discovery(
 
     // Spawn passive/supplementary discovery task only during full discovery sweeps
     if use_arp && !skip_liveness_probe {
+        #[cfg(unix)]
         let ctx_clone = ctx.clone();
         join_set.spawn(async move {
             let mut passive_devices = Vec::new();
@@ -150,6 +151,7 @@ pub async fn stage_host_discovery(
             }
 
             // 3. IPv6 discovery
+            #[cfg(unix)]
             if let Ok(ipv6_devs) =
                 crate::network::ipv6_discovery::discover_ipv6_hosts(ctx_clone.event_tx.clone())
                     .await

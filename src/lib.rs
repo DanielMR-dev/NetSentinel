@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod history;
 pub mod history_adapter;
+#[cfg(unix)]
 pub mod ipc;
 pub mod network;
 pub mod reporting;

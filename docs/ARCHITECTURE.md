@@ -49,7 +49,7 @@ The `ArpProvider` and `GatewayProvider` interfaces select platform adapters at c
 
 TCP Connect uses ordinary sockets and ARP table discovery reads the system cache. Features that use raw sockets or datalink capture depend on OS permissions and available backends. Linux privilege detection checks root and `CAP_NET_RAW`. The UI reports capabilities and the scan pipeline uses fallbacks where supported. Treat these capabilities as platform-specific until verified. Background capture starts at application launch, selects an eligible interface, and currently receives no configured default gateway.
 
-Nexus uses tonic and prost with the protobuf definitions in the `proto` submodule. `NexusIntercom` offers `StreamEvents` and `TriggerAction` over the Unix socket at `/tmp/nexus_central.sock`. Host-discovery and security-alert events are forwarded to Iced. Command triggers currently surface as UI status messages. Linux uses this path today and Windows transport work is tracked in the [roadmap](../AGENTS.md#native-release-roadmap).
+Nexus uses tonic and prost with the protobuf definitions in the `proto` submodule. `NexusIntercom` offers `StreamEvents` and `TriggerAction` over the Unix socket at `/tmp/nexus_central.sock`. Host-discovery and security-alert events are forwarded to Iced. Command triggers currently surface as UI status messages. The Nexus listener and its subscription compile on Unix. The essential Windows build runs without the Nexus listener or a packet capture driver. Windows transport work is tracked in the [roadmap](../AGENTS.md#native-release-roadmap).
 
 ## Capability status
 

@@ -61,14 +61,18 @@ pub fn check_system_privileges() -> PrivilegeStatus {
 
     let (is_elevated, has_cap_net_raw, has_raw_socket) = check_platform_privileges(&platform);
 
-    // All raw-packet features depend on raw socket capability
-    let syn_scan_available = has_raw_socket;
+    let datalink_available = cfg!(unix) && has_raw_socket;
+    let syn_scan_available = datalink_available;
     let icmp_available = has_raw_socket;
-    let arp_available = has_raw_socket;
-    let udp_scan_available = has_raw_socket;
-    let sctp_scan_available = has_raw_socket;
-    let ipv6_discovery_available = has_raw_socket;
-    let fin_xmas_null_available = has_raw_socket;
+    let arp_available = datalink_available;
+    let udp_scan_available = datalink_available;
+    let sctp_scan_available = datalink_available;
+    let ipv6_discovery_available = datalink_available;
+    let fin_xmas_null_available = datalink_available;
+
+    if cfg!(windows) {
+        warnings.push("This build supports TCP Connect and basic UDP. Packet capture and datalink scan modes are unavailable.".to_string());
+    }
 
     // Generate warnings for missing capabilities
     if !is_elevated {
@@ -85,12 +89,8 @@ pub fn check_system_privileges() -> PrivilegeStatus {
                 }
             }
             "windows" => {
-                warnings.push(
-                    "Not running as Administrator. SYN/FIN/XMAS/NULL, ICMP ping, \
-                     ARP sweep, UDP raw, SCTP and IPv6 raw discovery will be \
-                     unavailable. Run as Administrator for full functionality."
-                        .to_string(),
-                );
+                warnings
+                    .push("ICMP ping requires Administrator privileges on Windows.".to_string());
             }
             "macos" => {
                 warnings.push(
@@ -206,7 +206,10 @@ fn check_linux_privileges() -> (bool, bool, bool) {
 /// Windows privilege check: Administrator.
 #[cfg(target_os = "windows")]
 fn check_windows_privileges() -> (bool, bool, bool) {
+    use std::os::windows::process::CommandExt;
+
     let output = std::process::Command::new("net")
+        .creation_flags(crate::network::platform::CREATE_NO_WINDOW)
         .arg("session")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

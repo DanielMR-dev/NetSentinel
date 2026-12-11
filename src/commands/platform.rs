@@ -90,11 +90,7 @@ pub fn get_platform_capabilities() -> PlatformCapabilities {
                 "Run with sudo or set capabilities."
             )
             .to_string(),
-            "windows" => concat!(
-                "ICMP ping requires Administrator privileges. ",
-                "Run as Administrator and ensure Npcap is installed."
-            )
-            .to_string(),
+            "windows" => "ICMP ping requires Windows raw socket permission.".to_string(),
             "macos" => "ICMP ping requires root privileges. Run with sudo.".to_string(),
             other => {
                 format!("ICMP ping is not supported on platform '{}'.", other)
@@ -115,11 +111,7 @@ pub fn get_platform_capabilities() -> PlatformCapabilities {
                 "Run with sudo or set capabilities for stealth scanning."
             )
             .to_string(),
-            "windows" => concat!(
-                "SYN scanning requires Administrator privileges and Npcap. ",
-                "Run as Administrator for stealth scanning."
-            )
-            .to_string(),
+            "windows" => "SYN scanning is unavailable in this Windows build.".to_string(),
             "macos" => "SYN scanning requires root privileges. Run with sudo for stealth scanning."
                 .to_string(),
             _ => "SYN scanning is not available on this platform.".to_string(),
@@ -186,25 +178,10 @@ mod tests {
     fn test_icmp_ping_conditional() {
         let caps = get_platform_capabilities();
 
-        if caps.is_elevated {
-            assert!(
-                caps.capabilities.contains(&"icmp_ping".to_string()),
-                "icmp_ping must be present when is_elevated is true"
-            );
-            assert!(
-                caps.warnings.is_empty(),
-                "No warnings expected when all capabilities are available"
-            );
-        } else {
-            assert!(
-                !caps.capabilities.contains(&"icmp_ping".to_string()),
-                "icmp_ping must NOT be present when is_elevated is false"
-            );
-            assert!(
-                !caps.warnings.is_empty(),
-                "Warnings must be present when ICMP is unavailable"
-            );
-        }
+        assert_eq!(
+            caps.capabilities.iter().any(|cap| cap == "icmp_ping"),
+            privileges::check_system_privileges().icmp_available
+        );
     }
 
     #[test]

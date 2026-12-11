@@ -2,9 +2,14 @@
 //!
 //! Entry point that launches the Iced GUI application.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
 use std::sync::Arc;
 
+#[cfg(unix)]
 fn main() -> iced::Result {
     // Start background capture thread
     let capture_running = Arc::new(AtomicBool::new(true));
@@ -17,4 +22,9 @@ fn main() -> iced::Result {
 
     capture_running.store(false, Ordering::Relaxed);
     result
+}
+
+#[cfg(windows)]
+fn main() -> iced::Result {
+    netsentinel::ui::run()
 }

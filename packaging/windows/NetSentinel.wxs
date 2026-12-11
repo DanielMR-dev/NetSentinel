@@ -1,0 +1,36 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="NetSentinel"
+           Manufacturer="Daniel Mira Restrepo"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="C5962A4B-FCA7-4844-B5BA-30E88A194AC0"
+           Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of NetSentinel is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="NetSentinel">
+        <Component Id="Application" Guid="4EA1C2C7-DFE2-4D14-A99B-A6771C7CA0BC">
+          <File Id="NetSentinelExe" Source="$(var.AppBinary)" Name="netsentinel.exe" />
+          <File Source="$(var.LicenseFile)" Name="LICENSE.txt" />
+          <RegistryValue Root="HKCU" Key="Software\NetSentinel\Installer"
+                         Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+          <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="ApplicationShortcut" Guid="F8BAEA02-2FAC-4781-8CDB-50FEC5E3A4E3">
+        <Shortcut Id="StartMenuShortcut" Name="NetSentinel"
+                  Target="[#NetSentinelExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\NetSentinel\Installer"
+                       Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="DesktopApplication">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="ApplicationShortcut" />
+    </Feature>
+  </Package>
+</Wix>

@@ -98,6 +98,7 @@ pub enum GuidedScanProfile {
     StandardAudit,
     DeepAudit,
     WebServicesAudit,
+    #[cfg(unix)]
     StealthRawScan,
 }
 
@@ -187,6 +188,7 @@ impl GuidedScanProfile {
             GuidedScanProfile::StandardAudit => "Standard audit",
             GuidedScanProfile::DeepAudit => "Deep audit",
             GuidedScanProfile::WebServicesAudit => "Web services audit",
+            #[cfg(unix)]
             GuidedScanProfile::StealthRawScan => "Stealth/raw scan",
         }
     }
@@ -198,6 +200,7 @@ impl GuidedScanProfile {
             GuidedScanProfile::StandardAudit,
             GuidedScanProfile::DeepAudit,
             GuidedScanProfile::WebServicesAudit,
+            #[cfg(unix)]
             GuidedScanProfile::StealthRawScan,
         ]
     }
@@ -291,7 +294,9 @@ pub enum Message {
     LogsExportCompleted(Result<bool, String>),
 
     // IPC
+    #[cfg(unix)]
     IpcServerStopped(Result<(), String>),
+    #[cfg(unix)]
     IpcCommandReceived(String),
 
     // Device selection
@@ -398,6 +403,7 @@ pub struct NetSentinelApp {
     scan_state: Arc<SharedScanState>,
     event_rx: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<AppEvent>>>>,
     event_tx: Option<mpsc::UnboundedSender<AppEvent>>,
+    #[cfg(unix)]
     ipc_rx: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<AppEvent>>>>,
 
     // System info
@@ -502,7 +508,9 @@ impl NetSentinelApp {
         let scan_state = Arc::new(SharedScanState::new());
         let event_rx_arc = Arc::new(tokio::sync::Mutex::new(None));
 
+        #[cfg(unix)]
         let (ipc_tx, ipc_rx) = mpsc::channel(1024);
+        #[cfg(unix)]
         let ipc_rx_arc = Arc::new(tokio::sync::Mutex::new(Some(ipc_rx)));
 
         let app = Self {
@@ -510,6 +518,7 @@ impl NetSentinelApp {
             scan_state,
             event_rx: event_rx_arc,
             event_tx: None,
+            #[cfg(unix)]
             ipc_rx: ipc_rx_arc,
             device_info: None,
             network_info: None,
@@ -591,12 +600,13 @@ impl NetSentinelApp {
         };
 
         // Load initial data
+        #[cfg(unix)]
         let ipc_task = Task::perform(
             async move {
-                let _ = crate::ipc::IpcServer::new("/tmp/nexus_central.sock")
+                crate::ipc::IpcServer::new("/tmp/nexus_central.sock")
                     .run(ipc_tx)
-                    .await;
-                Ok(())
+                    .await
+                    .map_err(|error| error.to_string())
             },
             Message::IpcServerStopped,
         );
@@ -611,6 +621,7 @@ impl NetSentinelApp {
             load_history(app.history_load_generation),
             load_baselines(),
             load_triage_snapshot(),
+            #[cfg(unix)]
             ipc_task,
         ]);
 
@@ -1161,6 +1172,7 @@ impl NetSentinelApp {
                 100,
                 ScanMode::FullAudit,
             ),
+            #[cfg(unix)]
             GuidedScanProfile::StealthRawScan => (
                 ScanType::Syn,
                 "top-1000",
@@ -1570,6 +1582,7 @@ impl NetSentinelApp {
                 Task::none()
             }
 
+            #[cfg(unix)]
             Message::IpcServerStopped(result) => {
                 if let Err(e) = result {
                     self.status_message = Some(format!("IPC Server failed: {}", e));
@@ -1577,6 +1590,7 @@ impl NetSentinelApp {
                 Task::none()
             }
 
+            #[cfg(unix)]
             Message::IpcCommandReceived(cmd) => {
                 self.status_message = Some(format!("Received command: {}", cmd));
                 Task::none()
@@ -2973,9 +2987,17 @@ impl NetSentinelApp {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::new();
 
-        // 1. IPC Subscription (Always running)
+        #[cfg(unix)]
+        subs.push(self.ipc_subscription());
+
+        self.add_scan_subscription(&mut subs);
+        Subscription::batch(subs)
+    }
+
+    #[cfg(unix)]
+    fn ipc_subscription(&self) -> Subscription<Message> {
         let ipc_rx_arc = self.ipc_rx.clone();
-        subs.push(Subscription::run_with_id(
+        Subscription::run_with_id(
             "ipc-events",
             iced::stream::channel(100, move |mut output| async move {
                 let mut receiver = ipc_rx_arc.lock().await.take();
@@ -3046,9 +3068,10 @@ impl NetSentinelApp {
                     }
                 }
             }),
-        ));
+        )
+    }
 
-        // 2. Scanner Subscription
+    fn add_scan_subscription(&self, subs: &mut Vec<Subscription<Message>>) {
         if self.is_scanning {
             let rx = self.event_rx.clone();
             subs.push(Subscription::run_with_id(
@@ -3129,8 +3152,6 @@ impl NetSentinelApp {
                 }),
             ));
         }
-
-        Subscription::batch(subs)
     }
 }
 

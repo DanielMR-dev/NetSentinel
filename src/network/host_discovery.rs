@@ -204,8 +204,8 @@ pub(crate) async fn get_mac_from_arp(ip: &str) -> Option<String> {
 /// Attempt reverse DNS lookup for an IP address with a timeout.
 /// Returns `None` if lookup fails or times out.
 ///
-/// Uses `libc::getnameinfo` via `spawn_blocking` since reverse DNS
-/// is a blocking operation with no pure-async alternative in tokio.
+/// On Unix, runs the blocking name lookup off the async executor.
+#[cfg(unix)]
 pub async fn reverse_dns_lookup(ip: &str) -> Option<String> {
     let ip_owned = ip.to_string();
     let timeout = std::time::Duration::from_secs(2);
@@ -218,9 +218,15 @@ pub async fn reverse_dns_lookup(ip: &str) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
+pub async fn reverse_dns_lookup(_ip: &str) -> Option<String> {
+    None
+}
+
 /// Blocking reverse DNS lookup using `libc::getnameinfo`.
 ///
 /// Returns `Some(hostname)` if a PTR record is found and it differs from the IP.
+#[cfg(unix)]
 fn reverse_dns_lookup_blocking(ip: &str) -> Option<String> {
     use std::ffi::CStr;
     use std::mem;

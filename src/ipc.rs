@@ -3,7 +3,8 @@ pub mod nexus_ipc {
 }
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::wrappers::UnixListenerStream;
@@ -204,26 +205,21 @@ impl IpcServer {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let path = Path::new(&self.socket_path);
 
-        // Clean up any stale socket file
-        if path.exists() {
-            std::fs::remove_file(path)?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            tokio::fs::create_dir_all(parent).await?;
         }
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let uds = tokio::net::UnixListener::bind(path)?;
-        let stream = UnixListenerStream::new(uds);
+        let (listener, _socket) = bind_socket(path).await?;
+        let stream = UnixListenerStream::new(listener);
 
         let intercom = NexusIntercomImpl { event_tx };
-        let server = NexusIntercomServer::new(intercom);
-
-        // Surgical cleanup via tokio::signal::ctrl_c shutdown hook
         tonic::transport::Server::builder()
-            .add_service(server)
+            .add_service(NexusIntercomServer::new(intercom))
             .serve_with_incoming_shutdown(stream, async {
-                tokio::signal::ctrl_c().await.ok();
+                let _ = tokio::signal::ctrl_c().await;
             })
             .await?;
 
@@ -231,12 +227,100 @@ impl IpcServer {
     }
 }
 
-impl Drop for IpcServer {
-    fn drop(&mut self) {
-        // Surgical cleanup on drop
-        let path = Path::new(&self.socket_path);
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+struct BoundSocket {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl BoundSocket {
+    fn new(path: &Path, metadata: &std::fs::Metadata) -> Self {
+        Self {
+            path: path.to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
         }
+    }
+}
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        if let Ok(metadata) = std::fs::symlink_metadata(&self.path) {
+            if metadata.file_type().is_socket()
+                && metadata.dev() == self.device
+                && metadata.ino() == self.inode
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+async fn bind_socket(path: &Path) -> std::io::Result<(tokio::net::UnixListener, BoundSocket)> {
+    let listener = match tokio::net::UnixListener::bind(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+            let metadata = tokio::fs::symlink_metadata(path).await?;
+            if !metadata.file_type().is_socket() {
+                return Err(error);
+            }
+            match tokio::net::UnixStream::connect(path).await {
+                Err(connect_error)
+                    if connect_error.kind() == std::io::ErrorKind::ConnectionRefused =>
+                {
+                    drop(BoundSocket::new(path, &metadata));
+                    tokio::net::UnixListener::bind(path)?
+                }
+                _ => return Err(error),
+            }
+        }
+        result => result?,
+    };
+
+    let metadata = tokio::fs::symlink_metadata(path).await?;
+    Ok((listener, BoundSocket::new(path, &metadata)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listener_preserves_occupied_paths_and_cleans_up_after_shutdown() {
+        let directory = tempfile::tempdir().expect("temporary Nexus directory");
+        let path = directory.path().join("nexus.sock");
+        tokio::fs::write(&path, b"keep").await.expect("write file");
+        assert!(bind_socket(&path).await.is_err());
+        assert_eq!(tokio::fs::read(&path).await.expect("read file"), b"keep");
+        tokio::fs::remove_file(&path).await.expect("remove file");
+
+        // A stale socket left by an interrupted previous process is reusable.
+        drop(tokio::net::UnixListener::bind(&path).expect("bind stale socket"));
+        let (listener, socket) = bind_socket(&path).await.expect("bind listener");
+        assert!(bind_socket(&path).await.is_err());
+        let client = tokio::net::UnixStream::connect(&path).await;
+        assert!(client.is_ok());
+        drop(listener);
+        drop(socket);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn nexus_host_event_reaches_the_ui_channel() {
+        let (event_tx, mut event_rx) = mpsc::channel(1);
+        let service = NexusIntercomImpl { event_tx };
+        let host = nexus_ipc::NetworkHost {
+            ip_address: "127.0.0.1".to_string(),
+            ..Default::default()
+        };
+        service
+            .trigger_action(Request::new(IpcMessage {
+                payload: Some(nexus_ipc::ipc_message::Payload::HostDiscovered(host)),
+            }))
+            .await
+            .expect("deliver host event");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(AppEvent::DeviceFound(device)) if device.ip == "127.0.0.1"
+        ));
     }
 }

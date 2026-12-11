@@ -7,9 +7,9 @@ Use this file for project direction, work sequencing, and contributor rules. Con
 ## Current state
 
 - Guided scan profiles, scan lifecycle controls, device and findings views, local history, analyst triage, baselines, topology, and exports are implemented. The feature status and platform dependencies are recorded in the [architecture reference](docs/ARCHITECTURE.md#capability-status).
-- The debug binary and locked workspace tests passed in WSL2 x86-64 at baseline commit `27a4117` with Rust `1.100.1`. The test run passed 229 tests and skipped one doctest. Native desktop launch and installation are pending on both platforms. [Validation matrix](docs/DEVELOPMENT.md#platform-validation)
-- Windows has ARP and gateway adapters. The unconditional Unix socket server in `src/ipc.rs` is a confirmed source-level portability blocker. `src/lib.rs` exports the module and `src/ui/mod.rs` starts it on application initialization. Native Windows compilation may expose additional blockers.
-- `Cargo.toml` declares Rust `1.77.2`. Dependencies in the locked Linux x86-64 graph declare a minimum of Rust `1.88.0`. Use stable Rust for development and align the declared minimum with a verified toolchain during Stage 1. [Toolchain details](docs/DEVELOPMENT.md#toolchain-and-prerequisites)
+- The locked suite passed 233 tests in WSL2 and 231 tests on Windows. Startup opened a graphical window and initialized SQLite in WSLg and on Windows under a standard user account. Native Ubuntu Desktop validation is pending. [Validation matrix](docs/DEVELOPMENT.md#platform-validation)
+- Windows runs the essential build without the capture driver. Nexus starts on Unix, where its startup errors are reported separately from desktop initialization. Windows uses its ARP and gateway adapters and supports TCP Connect and basic UDP.
+- The package declares Rust `1.88` after checks with Rust `1.88.0` on the Linux and Windows x64 targets. CI is configured to check the minimum and build, test, and package with Rust `1.100.1`. [Toolchain details](docs/DEVELOPMENT.md#toolchain-and-prerequisites)
 
 ## Native release roadmap
 
@@ -18,12 +18,36 @@ The first release must install and run as a standard user on Windows 11 x64 and 
 | Stage | Status | Work and exit criteria |
 | --- | --- | --- |
 | 0. Record the baseline | Complete | Record the WSL2 build and test results, toolchain, existing platform adapters, and known portability blocker. |
-| 1. Build and launch on native desktops | Next | Isolate the Unix Nexus transport and its UI startup task. Preserve the Unix socket on Linux and let the Windows app launch with Nexus disabled. Resolve additional compilation or linkage blockers and verify the app opens as a standard user on both target desktops. |
-| 2. Validate the essential workflow | Planned | On both desktops, confirm network selection, TCP Connect inventory in an authorized test network, history reopening after restart, and CSV and JSON export. Exercise the native save dialog, per-user data paths, and an existing SQLite scan database. |
-| 3. Package and release | Planned | Run locked build and test jobs on native Windows and Linux runners. Produce an MSI and a `.deb`. On clean target desktops, verify installation, standard-user launch, upgrade with data retention, and uninstallation. Attach evidence for both artifacts before marking the release ready. |
+| 1. Build and launch on native desktops | In validation | The Unix Nexus boundary and Windows driver-free build are implemented. Windows and WSLg startup passed. Verify standard-user startup on native Ubuntu Desktop and record the CI run. |
+| 2. Validate the essential workflow | In validation | Loopback inventory, SQLite reopen, cancellation, and export file checks pass in automated tests. Check the end-to-end GUI flow, including network selection and native save dialogs, on both desktops. |
+| 3. Package and release | In validation | The MSI passed install, upgrade, launch, and uninstall checks on the Windows host with SQLite retention. The Debian package passed an isolated package lifecycle check. Close clean-desktop acceptance and record the CI artifacts before publishing. |
 | 4. Extend platform capabilities | Planned | Validate passive capture and permission detection per platform, surface traffic alerts in Iced, and extend Nexus to Windows. Track each capability separately and publish its support status after platform testing. |
 
-**Next task.** Start Stage 1 with `src/ipc.rs`, the module declaration in `src/lib.rs`, and the startup task in `src/ui/mod.rs`. Keep the existing Linux Nexus contract and allow Windows startup without the Unix listener. Use the locked build and test commands on both targets. Record additional blockers separately from the known IPC dependency. [Development guide](docs/DEVELOPMENT.md#native-desktop-acceptance)
+**Next task.** Complete the [native desktop acceptance checklist](docs/DEVELOPMENT.md#native-desktop-acceptance), starting with Ubuntu Desktop 26.04. Record the end-to-end GUI results and the CI artifact run before marking a release ready.
+
+## Development plan for the first release
+
+### 1. Port startup and establish continuous integration
+
+1. **Isolate Nexus.** Gate the existing IPC module and the Iced channel, startup task, and subscription behind the same Unix target condition. Keep the Linux socket path and protobuf contract. Forward listener errors through the existing Iced result message and let Dashboard initialization finish. Keep the scan event subscription independent of Nexus. Check Linux event delivery with a temporary socket and verify that a listener error leaves the desktop usable. [IPC implementation](src/ipc.rs)
+2. **Isolate capture dependencies.** Build the Windows x64 MSVC binary and check which modules bring in the `pnet` datalink library, whose Windows backend links against `Packet`. Use target-specific Cargo dependencies and conditional compilation at the network module boundary to exclude that backend from the essential Windows build. Mark driver-dependent paths unavailable and skip the capture thread on that build. Reuse the current platform network information and TCP Connect paths. Verify the executable starts on Windows 11 x64 with a standard account and without a packet capture driver. Preserve the Linux implementation. [pnet Windows requirements](https://docs.rs/crate/pnet_datalink/0.35.0/source/README.md), [Cargo target dependencies](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#platform-specific-dependencies)
+3. **Add build and test jobs early.** Initialize the pinned `proto` submodule and run formatting, Clippy, locked workspace tests, and a locked binary build in GitHub Actions. Use `ubuntu-26.04` and `windows-2025` x64 for compilation and automated tests. Use Windows 11 and Ubuntu Desktop 26.04 for graphical and runtime acceptance. Verify the lowest intended Rust toolchain on both build targets before aligning `rust-version` and document the tested minimum. [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+
+### 2. Verify the inventory, history, and export workflow
+
+- Test on a small authorized network with a known endpoint. Confirm the Dashboard shows usable network information, the user can enter the intended CIDR, and a TCP Connect inventory displays the expected device. Confirm that a cancelled scan settles before a new one starts and keeps results already committed. Keep networking, SQLite, and file dialogs outside Iced's render path and retain the existing timeouts, resource limits, and cancellation signals.
+- Reopen the same session after restart. Use a copy of an existing scan database to verify that schema initialization preserves history and triage data. Test reopening with a selection change while results are loading. Keep asynchronous replies tied to their request and deliver result events only after the corresponding SQLite transaction commits.
+- Export CSV and JSON from Scan through the native save dialog. Verify the saved files contain the expected device, and check cancellation and an unwritable destination. Report failures with actionable context while keeping the current results visible.
+
+### 3. Build and validate the release packages
+
+- Generate the Windows MSI with WiX and the Ubuntu `.deb` with the Debian packaging tools. Build from the same release commit with `Cargo.lock`, keep package identity stable across upgrades, and include a desktop launcher. Publish versioned artifacts with SHA-256 checksums after both platforms pass acceptance. [WiX command reference](https://docs.firegiant.com/wix/tools/wixexe/)
+- On clean machines or VMs, install each package, launch it as a standard user, and repeat the essential workflow. Upgrade from an earlier test package containing saved sessions and confirm data survives. Verify uninstallation removes the application and leaves user-owned scan data available.
+- Record the exact commit, toolchain, platform, package version, and outcomes. Keep a failed platform open in the matrix until its acceptance checks pass. After the first release, validate passive capture and Nexus on Windows as separate work items. [Validation matrix](docs/DEVELOPMENT.md#platform-validation)
+
+### Review gate for each change
+
+Review small changes by concern. Use `Result` and structured logging for fallible operations. Keep blocking OS calls and SQLite work in background tasks, scope locks before awaits, and preserve pure Iced views. Add targeted regression coverage for the behavior changed by each pull request. Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked`, `cargo test --workspace --locked`, and `cargo build --bin netsentinel --locked`. Review Clippy's existing diagnostics and fix any introduced by the change.
 
 ## Code map
 

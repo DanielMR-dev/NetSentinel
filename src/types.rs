@@ -526,11 +526,16 @@ impl ScanType {
     pub fn all_types() -> &'static [ScanType] {
         &[
             ScanType::Connect,
+            #[cfg(unix)]
             ScanType::Syn,
+            #[cfg(unix)]
             ScanType::Fin,
+            #[cfg(unix)]
             ScanType::Xmas,
+            #[cfg(unix)]
             ScanType::Null,
             ScanType::Udp,
+            #[cfg(unix)]
             ScanType::Sctp,
         ]
     }

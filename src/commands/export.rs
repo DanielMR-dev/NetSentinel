@@ -116,26 +116,67 @@ pub async fn export_audit_report(format: String, devices: Vec<Device>) -> Result
     .map_err(|e| ScanError::NetworkError(format!("Dialog thread panic: {}", e)))?;
 
     if let Some(path) = file_path {
-        let content = if fmt == "csv" {
-            devices_to_csv(&devices)
-        } else {
-            serde_json::to_string_pretty(&devices)
-                .map_err(|e| ScanError::NetworkError(format!("JSON serialization failed: {}", e)))?
-        };
-
-        tokio::fs::write(&path, content)
-            .await
-            .map_err(|e| ScanError::NetworkError(format!("Failed to write report file: {}", e)))?;
+        write_export(&fmt, &devices, &path).await?;
         Ok(true)
     } else {
         Ok(false) // user cancelled
     }
 }
 
+async fn write_export(
+    format: &str,
+    devices: &[Device],
+    path: &std::path::Path,
+) -> Result<(), ScanError> {
+    let content = if format == "csv" {
+        devices_to_csv(devices)
+    } else {
+        serde_json::to_string_pretty(devices).map_err(|error| {
+            ScanError::NetworkError(format!("JSON serialization failed: {error}"))
+        })?
+    };
+    tokio::fs::write(path, content)
+        .await
+        .map_err(|error| ScanError::IoError(format!("Could not write {}: {error}", path.display())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{Device, DeviceStatus, Port, PortState};
+
+    #[tokio::test]
+    async fn writes_both_export_formats_and_reports_unwritable_destination() {
+        let directory = tempfile::tempdir().expect("temporary export directory");
+        let devices = [Device::new("127.0.0.1".to_string())];
+        let csv_path = directory.path().join("inventory.csv");
+        let json_path = directory.path().join("inventory.json");
+
+        write_export("csv", &devices, &csv_path)
+            .await
+            .expect("write CSV");
+        write_export("json", &devices, &json_path)
+            .await
+            .expect("write JSON");
+
+        let csv = tokio::fs::read_to_string(csv_path).await.expect("read CSV");
+        assert!(csv
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.starts_with("127.0.0.1,")));
+        let json = tokio::fs::read_to_string(json_path)
+            .await
+            .expect("read JSON");
+        let exported: Vec<Device> = serde_json::from_str(&json).expect("decode JSON");
+        assert_eq!(exported[0].ip, devices[0].ip);
+
+        let error = write_export("csv", &devices, directory.path())
+            .await
+            .expect_err("cannot export over an existing directory");
+        assert!(error
+            .to_string()
+            .contains(&directory.path().display().to_string()));
+    }
 
     #[test]
     fn test_devices_to_csv_formatting() {

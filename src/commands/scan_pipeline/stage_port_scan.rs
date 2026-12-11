@@ -73,17 +73,16 @@ pub async fn stage_port_scan(
     });
     emit_stage_lifecycle(ctx.as_ref(), "port_scan", "started");
 
-    // Check privileges for UDP scan mode (same as original code)
-    let mut udp_uses_raw = true;
-    if scan_type == ScanType::Udp {
-        if let Ok(priv_status) =
-            tokio::task::spawn_blocking(crate::network::privileges::check_system_privileges).await
-        {
-            if !priv_status.udp_scan_available {
-                udp_uses_raw = false;
-            }
-        }
-    }
+    #[cfg(unix)]
+    let udp_uses_raw = if scan_type == ScanType::Udp {
+        tokio::task::spawn_blocking(crate::network::privileges::check_system_privileges)
+            .await
+            .is_ok_and(|status| status.udp_scan_available)
+    } else {
+        false
+    };
+    #[cfg(windows)]
+    let udp_uses_raw = false;
 
     loop {
         tokio::select! {
@@ -136,7 +135,7 @@ pub async fn stage_port_scan(
                 let scan_type_c = scan_type.clone();
                 let timing_c = timing_template.clone();
                 // Acquire raw socket permit if it's a raw scan type
-                let is_raw = matches!(
+                let is_raw = cfg!(unix) && matches!(
                     scan_type_c,
                     ScanType::Syn | ScanType::Fin | ScanType::Xmas | ScanType::Null | ScanType::Udp | ScanType::Sctp
                 );
@@ -158,7 +157,7 @@ pub async fn stage_port_scan(
 
                     let timing_controller = TimingController::new(timing_c);
 
-                    let (scanned_ports, detected_ttl) = match parsed_ip {
+                    let (scanned_ports, detected_ttl): (Vec<Port>, Option<u8>) = match parsed_ip {
                         IpAddr::V6(_) => match scan_type_c {
                             ScanType::Connect => {
                                 let timeout_ms =
@@ -187,6 +186,7 @@ pub async fn stage_port_scan(
                             }
                         },
                         IpAddr::V4(ip_addr) => match scan_type_c {
+                            #[cfg(unix)]
                             ScanType::Syn | ScanType::Fin | ScanType::Xmas | ScanType::Null => {
                                 if let Ok(scanner) =
                                     crate::network::tcp_raw_scan::RawTcpScanner::new_for_target(
@@ -201,27 +201,23 @@ pub async fn stage_port_scan(
                                 }
                             }
                             ScanType::Udp => {
-                                if udp_uses_raw {
-                                    if let Ok(scanner) =
-                                        crate::network::udp_raw_scan::UdpRawScanner::new_for_target(
-                                            ip_addr,
-                                        )
-                                        .await
-                                    {
-                                        scanner.scan_ports(ip_addr, &ports_c, &timing_controller).await
-                                    } else {
-                                        let udp_ports = crate::network::udp_scan::scan_udp_ports(
-                                            IpAddr::V4(ip_addr),
-                                            &ports_c,
-                                            timing_controller.connection_timeout().as_millis()
-                                                as u64,
-                                        )
-                                        .await;
-                                        (udp_ports, None)
+                                #[cfg(unix)]
+                                let raw_result = if udp_uses_raw {
+                                    match crate::network::udp_raw_scan::UdpRawScanner::new_for_target(ip_addr).await {
+                                        Ok(scanner) => Some(scanner.scan_ports(ip_addr, &ports_c, &timing_controller).await),
+                                        Err(_) => None,
                                     }
                                 } else {
+                                    None
+                                };
+                                #[cfg(windows)]
+                                let raw_result = None;
+
+                                if let Some(result) = raw_result {
+                                    result
+                                } else {
                                     let udp_ports = crate::network::udp_scan::scan_udp_ports(
-                                        IpAddr::V4(ip_addr),
+                                        parsed_ip,
                                         &ports_c,
                                         timing_controller.connection_timeout().as_millis() as u64,
                                     )
@@ -229,6 +225,7 @@ pub async fn stage_port_scan(
                                     (udp_ports, None)
                                 }
                             }
+                            #[cfg(unix)]
                             ScanType::Sctp => {
                                 if let Ok(scanner) =
                                     crate::network::sctp_scan::SctpScanner::new_for_target(ip_addr)
@@ -248,6 +245,8 @@ pub async fn stage_port_scan(
                                         .await;
                                 (connect_ports, None)
                             }
+                            #[cfg(windows)]
+                            _ => return Ok::<Device, ScanError>(device),
                         },
                     };
 

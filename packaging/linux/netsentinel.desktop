@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NetSentinel
+Comment=Network inventory and security auditing
+Exec=netsentinel
+Icon=netsentinel
+Terminal=false
+Categories=Network;

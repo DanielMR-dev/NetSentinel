@@ -12,6 +12,8 @@ use crate::types::{Device, DeviceStatus};
 
 use super::{ArpProvider, GatewayProvider};
 
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 // ---------------------------------------------------------------------------
 // ARP Provider
 // ---------------------------------------------------------------------------
@@ -60,6 +62,7 @@ pub struct WindowsGatewayProvider;
 impl GatewayProvider for WindowsGatewayProvider {
     async fn get_default_gateway(&self) -> Option<String> {
         let output = Command::new("route")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["print", "0.0.0.0"])
             .output()
             .await
@@ -81,6 +84,7 @@ impl GatewayProvider for WindowsGatewayProvider {
 /// Execute `arp -a` and return its stdout as a `String`.
 async fn run_arp_command() -> Result<String, ScanError> {
     let output = Command::new("arp")
+        .creation_flags(CREATE_NO_WINDOW)
         .arg("-a")
         .output()
         .await

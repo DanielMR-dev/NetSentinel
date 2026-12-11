@@ -298,7 +298,10 @@ fn check_privileges_impl() -> Result<(), ScanError> {
 /// Windows privilege check: Administrator
 #[cfg(target_os = "windows")]
 fn check_privileges_impl() -> Result<(), ScanError> {
+    use std::os::windows::process::CommandExt;
+
     let output = std::process::Command::new("net")
+        .creation_flags(crate::network::platform::CREATE_NO_WINDOW)
         .arg("session")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -307,9 +310,7 @@ fn check_privileges_impl() -> Result<(), ScanError> {
     match output {
         Ok(status) if status.success() => Ok(()),
         _ => Err(ScanError::PermissionDenied(
-            "ICMP ping requires Administrator privileges on Windows. \
-             Ensure Npcap is also installed for raw socket support."
-                .to_string(),
+            "ICMP ping requires Administrator privileges on Windows.".to_string(),
         )),
     }
 }

@@ -6,9 +6,9 @@ NetSentinel is developed in Ubuntu on WSL2 under Windows 11. Use that environmen
 
 ### Toolchain and prerequisites
 
-- Use stable Rust and Cargo. The recorded WSL2 build used Rust and Cargo `1.100.1`. The package declares `rust-version = "1.77.2"`, while the locked Linux x86-64 graph includes dependencies such as `time 0.3.47` that declare Rust `1.88.0`. Stage 1 will align the package declaration with verified support.
+- Rust `1.88` is the declared minimum. Rust `1.88.0` passed compile checks for Linux and Windows x64. The regular build and test jobs use Rust `1.100.1`.
 - On Ubuntu and WSL2, start with Git, a native compiler, `pkg-config`, and OpenSSL headers. Install the baseline dependencies with `sudo apt install git build-essential pkg-config libssl-dev`. Record any additional desktop dependencies found when building and running on a clean Ubuntu Desktop system.
-- On native Windows, use the Rust MSVC x64 toolchain with the MSVC build tools and Windows SDK. The current application has an unconditional Unix-only IPC module, so a Windows source build remains pending. The locked `pnet` dependency also documents a Windows packet import library. Check linkage and startup on Windows and record any required build or runtime dependency separately from optional capture support.
+- On native Windows, use the Rust MSVC x64 toolchain with the MSVC build tools and Windows SDK. The essential Windows target uses the static C runtime and omits the optional packet capture backend and Nexus listener. Reverse DNS enrichment currently uses a Unix backend.
 
 ### Checkout and run
 
@@ -29,15 +29,33 @@ Launch the UI from a graphical session. On WSL2, launching the app requires a wo
 
 ## Platform validation
 
-The baseline is the source at commit `27a4117`, verified on 2026-12-11. Build and test entries report actual runs. Desktop launch and package entries require separate evidence.
+The original WSL2 baseline was commit `27a4117`. The portability implementation was checked on 2026-12-11 using Rust `1.100.1` for binaries and tests. Build, desktop launch, and package lifecycle checks record separate evidence.
 
 | Environment | Build | Automated tests | Desktop launch | Install and upgrade |
 | --- | --- | --- | --- | --- |
-| Ubuntu 26.04.1 on WSL2 x86-64, Rust and Cargo 1.100.1 | Debug binary passed with `cargo build --bin netsentinel --locked --offline` | `cargo test --workspace --locked --offline` passed 229 tests. One doctest was skipped. | Pending | Development environment |
-| Ubuntu Desktop 26.04 x64 | Pending on a native desktop | Pending on a native runner | Pending | `.deb` planned |
-| Windows 11 x64 | Pending. Unix-only Nexus IPC is a known source-level blocker. | Pending on a native runner | Pending | MSI planned |
+| Ubuntu 26.04.1 on WSL2 x86-64 | Locked release binary passed | 233 passed, one doctest skipped | WSLg window opened and initialized SQLite | `.deb` checksum, isolated install, upgrade, purge, and user data retention passed |
+| Ubuntu Desktop 26.04 x64 | Native build runner configured | Native runner execution pending | Pending | Clean desktop install and upgrade pending |
+| Windows 11 x64, build 26300 | MSVC cross-build passed. Release binary has no packet driver or Visual C++ redistributable DLL imports. | 231 tests passed on Windows | Installed app opened as a standard user and initialized SQLite | Per-user MSI installation, upgrade, uninstall, and SQLite file retention passed on the Windows host |
 
-Linux CI and WSL2 results provide compiler and test coverage. Record graphical, network-adapter, and packaging checks from the target native desktop. Attach links to CI runs or manual test notes with the commit, OS version, architecture, Rust version, executed checks, and outcome.
+The [desktop workflow](../.github/workflows/desktop.yml) configures Linux and Windows build runners and uploads versioned packages with checksums as workflow artifacts. Record graphical, network-adapter, and packaging checks from the target native desktop. Attach links to CI runs or manual test notes with the commit, OS version, architecture, Rust version, executed checks, and outcome.
+
+## Build installers
+
+From the repository root on Ubuntu, install `dpkg-dev` and build the release binary before generating the `.deb`.
+
+```sh
+cargo build --bin netsentinel --release --locked
+packaging/linux/build-deb.sh
+```
+
+On Windows with the .NET 8 SDK and PowerShell, build the release binary with the MSVC x64 toolchain. The packaging script installs the pinned WiX version under `target/packaging-tools`. The MSI installs per user and adds a Start menu shortcut.
+
+```powershell
+cargo build --bin netsentinel --release --locked
+./packaging/windows/build-msi.ps1
+```
+
+Both scripts write versioned packages and SHA-256 files to `dist/` by default.
 
 ## Native desktop acceptance
 

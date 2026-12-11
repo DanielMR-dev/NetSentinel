@@ -167,7 +167,7 @@ pub async fn start_scan(
                             send_log(
                                 "warn",
                                 &format!(
-                                    "Insufficient privileges for {} scan (requires root/Administrator/CAP_NET_RAW). Downgrading to TCP Connect scan.",
+                                    "{} scan is unavailable. Falling back to TCP Connect.",
                                     effective_scan_type
                                 ),
                                 None,
@@ -179,12 +179,18 @@ pub async fn start_scan(
                         if !priv_status.udp_scan_available {
                             send_log(
                                 "warn",
-                                "Insufficient privileges for raw UDP scan (requires root/Administrator/CAP_NET_RAW). Falling back to UDP connect/basic scan for all hosts.",
+                                "Raw UDP scanning is unavailable. Falling back to basic UDP for all hosts.",
                                 None,
                             );
                         }
                     }
                     ScanType::Sctp => {
+                        #[cfg(windows)]
+                        return Err(ScanError::InvalidInput(
+                            "SCTP INIT scanning is unavailable in this Windows build.".to_string(),
+                        ));
+
+                        #[cfg(unix)]
                         if !priv_status.sctp_scan_available {
                             send_log(
                                 "error",
@@ -579,6 +585,8 @@ mod tests {
 
     async fn persistence_fixture(
         path: &std::path::Path,
+        cidr: &str,
+        total_hosts: u32,
     ) -> (
         Arc<PipelineContext>,
         mpsc::UnboundedReceiver<AppEvent>,
@@ -594,8 +602,8 @@ mod tests {
         scan_store
             .create_history_session(ScanSession {
                 id: scan_id.clone(),
-                cidr: "192.0.2.0/30".to_string(),
-                total_hosts: 4,
+                cidr: cidr.to_string(),
+                total_hosts,
                 config: StoredScanConfig::default(),
                 started_at: 1,
             })
@@ -627,10 +635,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_inventory_reopens_with_the_committed_open_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test endpoint");
+        let port = listener.local_addr().expect("test endpoint address").port();
+        let directory = tempfile::tempdir().expect("temporary scan store");
+        let (ctx, _events, pause_tx, _completion) =
+            persistence_fixture(directory.path(), "127.0.0.1/32", 1).await;
+        pause_tx.send_replace(false);
+
+        let (device_tx, device_rx) = mpsc::channel(1);
+        let (port_tx, mut port_rx) = mpsc::channel(1);
+        device_tx
+            .send(Device::new("127.0.0.1".to_string()))
+            .await
+            .expect("queue test target");
+        drop(device_tx);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::commands::scan_pipeline::stage_port_scan(
+                ctx.clone(),
+                vec![port],
+                ScanType::Connect,
+                TimingTemplate::default(),
+                device_rx,
+                port_tx,
+            ),
+        )
+        .await
+        .expect("scan completes within timeout")
+        .expect("scan test endpoint");
+        let device = port_rx.recv().await.expect("scanned device");
+        assert!(device.ports.iter().any(|result| {
+            result.number == port && result.state == crate::types::PortState::Open
+        }));
+
+        let (result_tx, result_rx) = mpsc::channel(1);
+        ctx.state.increment_scanned();
+        result_tx
+            .send((device, Vec::new()))
+            .await
+            .expect("queue snapshot");
+        drop(result_tx);
+        stage_persist::stage_persistence_ui(ctx.clone(), 1, result_rx)
+            .await
+            .expect("persist snapshot");
+        let (_, result) = stage_persist::complete_persistence(&ctx, 1, 10, Ok(())).await;
+        result.expect("finalize inventory");
+
+        let reopened = ScanStore::new(directory.path().to_owned());
+        let sessions = reopened
+            .list_history_sessions(1)
+            .await
+            .expect("reopen history");
+        assert_eq!(sessions[0].status, ScanSessionStatus::Completed);
+        let stored = reopened
+            .get_device(ctx.scan_id.clone(), "127.0.0.1".to_string())
+            .await
+            .expect("load stored endpoint")
+            .expect("endpoint exists");
+        assert_eq!(stored.ports[0].number, port);
+        assert_eq!(stored.ports[0].state, crate::types::PortState::Open);
+    }
+
+    #[tokio::test]
     async fn concurrent_stop_requests_wait_for_paused_session_to_be_saved() {
         let directory = tempfile::tempdir().expect("temporary scan store");
         let (ctx, mut events, pause_tx, completion_tx) =
-            persistence_fixture(directory.path()).await;
+            persistence_fixture(directory.path(), "192.0.2.0/30", 4).await;
         let (device_tx, device_rx) = mpsc::channel::<(Device, Vec<CveMatch>)>(2);
         pause_tx.send_replace(false);
         ctx.state.increment_scanned();
@@ -705,7 +778,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_target_count_is_saved_as_an_error() {
         let directory = tempfile::tempdir().expect("temporary scan store");
-        let (ctx, _, _, _) = persistence_fixture(directory.path()).await;
+        let (ctx, _, _, _) = persistence_fixture(directory.path(), "192.0.2.0/30", 4).await;
         ctx.state.increment_scanned();
 
         let (event, finalized) = stage_persist::complete_persistence(&ctx, 4, 10, Ok(())).await;
@@ -727,7 +800,7 @@ mod tests {
     #[tokio::test]
     async fn finalization_failure_is_visible_without_claiming_completion() {
         let directory = tempfile::tempdir().expect("temporary scan store");
-        let (ctx, _, _, _) = persistence_fixture(directory.path()).await;
+        let (ctx, _, _, _) = persistence_fixture(directory.path(), "192.0.2.0/30", 4).await;
         {
             let connection = rusqlite::Connection::open(directory.path().join("scan_results.db"))
                 .expect("open scan store for fault injection");
