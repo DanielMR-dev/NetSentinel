@@ -18,6 +18,4 @@ This directory contains placeholders for screenshots to capture from a running N
 
 When the UI stabilizes, replace each `.placeholder` file with a real `.png` screenshot of the same base name. Do not rename files without updating the manifest and any documentation references.
 
-## Note
-
-The main `README.md` does not currently embed these images to avoid broken links while the screenshots are not yet available. Once real images are added, uncomment or add `<img>` / markdown image references in the Screenshots section of `README.md`.
+See the [desktop architecture](../ARCHITECTURE.md#application-boundaries) for the views these captures document.
