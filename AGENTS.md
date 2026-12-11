@@ -23,7 +23,7 @@ The first release must install and run as a standard user on Windows 11 x64 and 
 | 3. Package and release | In validation | The MSI passed install, upgrade, launch, and uninstall checks on the Windows host with SQLite retention. The Debian package passed an isolated package lifecycle check. Close clean-desktop acceptance and record the CI artifacts before publishing. |
 | 4. Extend platform capabilities | Planned | Validate passive capture and permission detection per platform, surface traffic alerts in Iced, and extend Nexus to Windows. Track each capability separately and publish its support status after platform testing. |
 
-**Next task.** Complete the [native desktop acceptance checklist](docs/DEVELOPMENT.md#native-desktop-acceptance), starting with Ubuntu Desktop 26.04. Record the end-to-end GUI results and the CI artifact run before marking a release ready.
+**Next task.** Complete the [native desktop acceptance checklist](docs/DEVELOPMENT.md#native-desktop-acceptance), starting with Ubuntu Desktop 26.04. Record the end-to-end GUI results and the CI artifacts before marking a release ready. Then run the [two-visit inventory pilot](docs/PILOT.md) with a small business and use its results to choose the next product change.
 
 ## Development plan for the first release
 
