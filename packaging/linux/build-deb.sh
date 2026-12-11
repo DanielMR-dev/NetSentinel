@@ -6,10 +6,30 @@ binary=$(realpath "${1:-$repo_root/target/release/netsentinel}")
 output_dir=$(realpath -m "${2:-$repo_root/dist}")
 version=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["package"]["version"])' "$repo_root/Cargo.toml")
 
-if [[ ! -x "$binary" ]] || ! readelf -h "$binary" | grep -F 'Advanced Micro Devices X86-64' >/dev/null; then
+if [[ ! -x "$binary" ]] || ! LC_ALL=C readelf -h "$binary" | grep -F 'Advanced Micro Devices X86-64' >/dev/null; then
     echo "Expected an executable Linux x86-64 binary: $binary" >&2
     exit 1
 fi
+
+abi_report=$(LC_ALL=C readelf --version-info "$binary")
+# Only numeric GLIBC symbol versions are permitted on the Ubuntu 24.04 base.
+glibc_versions=$(awk '
+    /Version needs section/ { imports = 1 }
+    imports && /Name: GLIBC_/ {
+        sub(/^.*Name: GLIBC_/, "")
+        print $1
+    }
+' <<< "$abi_report" | sort -uV)
+if [[ -z "$glibc_versions" ]]; then
+    echo "Could not determine the required glibc ABI: $binary" >&2
+    exit 1
+fi
+while IFS= read -r glibc_version; do
+    if [[ ! "$glibc_version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || dpkg --compare-versions "$glibc_version" gt 2.39; then
+        echo "Unsupported glibc symbol GLIBC_$glibc_version. Build with Ubuntu 24.04 (glibc 2.39)." >&2
+        exit 1
+    fi
+done <<< "$glibc_versions"
 
 mkdir -p "$output_dir"
 stage=$(mktemp -d)
@@ -44,8 +64,8 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: Daniel Mira Restrepo
-Depends: $depends, libegl1, libxkbcommon0, libxkbcommon-x11-0
-Recommends: libvulkan1, xdg-desktop-portal
+Depends: $depends, libegl1, libwayland-client0, libx11-6, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, xdg-desktop-portal, xdg-desktop-portal-gtk
+Recommends: libvulkan1
 Description: Desktop network inventory and security auditing
  Includes local scan history and CSV and JSON export.
 CONTROL

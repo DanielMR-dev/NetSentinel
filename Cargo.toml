@@ -3,7 +3,7 @@ members = ["tools/nmap_parser"]
 
 [package]
 name = "netsentinel"
-version = "0.1.0"
+version = "0.2.0"
 description = "A network scanning and audit tool built with Rust + Iced"
 authors = ["Daniel Mira Restrepo"]
 license = "MIT"
