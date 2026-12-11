@@ -1,0 +1,75 @@
+name: Publish accepted desktop packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable tag pointing at the accepted main commit
+        type: string
+        required: true
+      acceptance_sha256:
+        description: SHA-256 of the reviewed acceptance.json
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: publish-desktop
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: desktop-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify and publish the approved draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          ACCEPTANCE_SHA256: ${{ inputs.acceptance_sha256 }}
+          LINUX_PUBLIC_KEY: ${{ vars.LINUX_RELEASE_PUBLIC_KEY }}
+          LINUX_FINGERPRINT: ${{ vars.LINUX_RELEASE_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$RELEASE_TAG" == "v$version" ]]
+          [[ "$ACCEPTANCE_SHA256" =~ ^[[:xdigit:]]{64}$ ]]
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")
+          tag_commit=$(jq -r .object.sha <<< "$ref")
+          if [[ $(jq -r .object.type <<< "$ref") == tag ]]; then
+            tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_commit" --jq .object.sha)
+          fi
+          [[ "$tag_commit" == "$GITHUB_SHA" ]]
+          [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft) == true ]]
+
+          candidate=$(mktemp -d)
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          trap 'rm -rf -- "$candidate" "$GNUPGHOME"' EXIT
+          gh release download "$RELEASE_TAG" --dir "$candidate"
+          printf '%s  %s\n' "${ACCEPTANCE_SHA256,,}" "$candidate/acceptance.json" | sha256sum -c -
+          python3 scripts/release/verify-candidate.py "$candidate" "$GITHUB_SHA"
+
+          [[ "$LINUX_FINGERPRINT" =~ ^[[:xdigit:]]{40}$ ]]
+          gpg --batch --import <<< "$LINUX_PUBLIC_KEY"
+          deb="$candidate/netsentinel_${version}_amd64.deb"
+          status=$(gpg --batch --status-fd 1 --verify "$deb.asc" "$deb")
+          awk -v key="${LINUX_FINGERPRINT^^}" '
+            $2 == "VALIDSIG" && ($3 == key || $NF == key) { valid = 1 }
+            END { exit !valid }
+          ' <<< "$status"
+
+          mkdir "$candidate/recheck"
+          gh release download "$RELEASE_TAG" --dir "$candidate/recheck"
+          python3 scripts/release/verify-candidate.py "$candidate/recheck" "$GITHUB_SHA"
+          for file in "$candidate"/*; do
+            if [[ -f "$file" ]]; then cmp "$file" "$candidate/recheck/${file##*/}"; fi
+          done
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --latest

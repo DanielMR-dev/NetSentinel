@@ -4,9 +4,9 @@ NetSentinel is a Rust and Iced desktop application for network inventory and sec
 
 - Discover hosts and services with guided scan profiles and live progress.
 - Review device details, findings, and topology. Save host notes and triage decisions.
-- Reopen scan history, compare baselines, and export results to CSV or JSON.
+- Reopen scan history, compare baselines, and export results to CSV, JSON, HTML, or PDF.
 
-The application is in development on WSL2. Native Windows and Linux desktop builds and installers are tracked in the [roadmap](AGENTS.md#native-release-roadmap).
+NetSentinel 0.2.0 targets Windows 10 22H2 with ESU, Windows 11 25H2 and 26H2, Ubuntu Desktop 24.04 and 26.04, Linux Mint 22.3 Cinnamon, and Debian 13 GNOME, all on x86-64. Check the [validation matrix](docs/DEVELOPMENT.md#platform-validation) for acceptance status. The planned GitHub release includes a per-user Windows MSI and a Debian package.
 
 ## Get started
 
