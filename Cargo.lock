@@ -3028,6 +3028,7 @@ dependencies = [
 name = "netsentinel"
 version = "0.2.0"
 dependencies = [
+ "ashpd",
  "async-trait",
  "bincode",
  "chrono",
@@ -3041,6 +3042,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "log",
+ "lopdf",
  "native-tls",
  "nmap_parser",
  "once_cell",
@@ -3068,6 +3070,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows 0.57.0",
  "x509-parser",
 ]
 

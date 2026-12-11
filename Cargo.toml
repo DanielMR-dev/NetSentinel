@@ -54,6 +54,15 @@ tonic = "0.12"
 prost = "0.13"
 tokio-stream = { version = "0.1", features = ["net"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.8", default-features = false, features = ["async-std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common"] }
+
+[dev-dependencies]
+lopdf = "0.26"
+
 [build-dependencies]
 bincode = "1.3.3"
 nmap_parser = { version = "0.1.0", path = "tools/nmap_parser" }

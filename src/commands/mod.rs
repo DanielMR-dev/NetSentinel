@@ -35,6 +35,7 @@ pub struct DeviceInfo {
 #[serde(rename_all = "camelCase")]
 pub struct NetworkInfo {
     pub ip_address: String,
+    pub ipv4_prefix: Option<u8>,
     pub mac_address: String,
     pub gateway: String,
     pub network_name: String,

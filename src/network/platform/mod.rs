@@ -9,6 +9,7 @@
 //! - **macOS**: Executes `arp -a` and `route -n get default` via `tokio::process::Command`
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 
 use async_trait::async_trait;
 
@@ -78,6 +79,29 @@ pub trait GatewayProvider: Send + Sync {
     ///
     /// Returns `None` if no default route is found.
     async fn get_default_gateway(&self) -> Option<String>;
+
+    /// Get the default route together with the interface that owns it, if known.
+    async fn get_default_route(&self) -> Option<DefaultRoute> {
+        let gateway = self.get_default_gateway().await?.parse().ok()?;
+        Some(DefaultRoute {
+            gateway: Some(gateway),
+            interface: None,
+        })
+    }
+}
+
+/// A default IPv4 route. An on-link route can have an interface without a gateway.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DefaultRoute {
+    pub gateway: Option<Ipv4Addr>,
+    pub interface: Option<RouteInterface>,
+}
+
+/// Identifier exposed by the platform routing table.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouteInterface {
+    Name(String),
+    Address(Ipv4Addr),
 }
 
 // ---------------------------------------------------------------------------

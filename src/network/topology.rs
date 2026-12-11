@@ -5,6 +5,7 @@
 //! flow observations. The builder performs no I/O and never panics.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use crate::types::{
     Device, EdgeKind, NodeKind, TopologyEdge, TopologyGraph, TopologyNode, TopologySource,
@@ -49,8 +50,8 @@ impl Default for TopologyInput {
 /// Build a topology graph from the provided input sources.
 ///
 /// The builder deduplicates nodes by stable id, adds gateway and localhost
-/// nodes when available, includes discovered devices, adds ARP-only nodes, and
-/// links non-gateway/non-local nodes to the gateway.
+/// nodes when available, and includes discovered devices and ARP-only nodes.
+/// Only the local default route provides a link between two nodes.
 pub fn build_topology_graph(input: TopologyInput) -> TopologyGraph {
     let mut graph = TopologyGraph::new();
 
@@ -81,7 +82,7 @@ pub fn build_topology_graph(input: TopologyInput) -> TopologyGraph {
         });
 
         // Link localhost to gateway when both are known.
-        if let Some(ref gw) = gateway_ip {
+        if let Some(gw) = gateway_ip.as_ref().filter(|gw| *gw != ip) {
             graph.add_edge(TopologyEdge {
                 source: ip.clone(),
                 target: gw.clone(),
@@ -133,27 +134,6 @@ pub fn build_topology_graph(input: TopologyInput) -> TopologyGraph {
         });
     }
 
-    // Link non-gateway, non-local nodes to the gateway.
-    if let Some(ref gw) = gateway_ip {
-        let gw_id = gw.clone();
-        let local_id = localhost_ip.clone();
-
-        let node_ids: Vec<String> = graph
-            .nodes
-            .iter()
-            .filter(|n| n.id != gw_id && local_id.as_ref().map_or(true, |l| n.id != *l))
-            .map(|n| n.id.clone())
-            .collect();
-
-        for node_id in node_ids {
-            graph.add_edge(TopologyEdge {
-                source: gw_id.clone(),
-                target: node_id,
-                kind: EdgeKind::GatewayLink,
-            });
-        }
-    }
-
     // `flows` is intentionally not used to create edges. It is exposed as a
     // future hook so the topology engine can synthesize flow-based edges once
     // reliable flow telemetry is integrated.
@@ -162,14 +142,10 @@ pub fn build_topology_graph(input: TopologyInput) -> TopologyGraph {
     graph
 }
 
-/// Validate that an IP string is non-empty and not a placeholder.
+/// Filter metadata that cannot identify a node on the network.
 fn is_valid_ip(ip: &str) -> bool {
-    let lower = ip.to_lowercase();
-    !ip.is_empty()
-        && lower != "unknown"
-        && lower != "0.0.0.0"
-        && lower != "::"
-        && !lower.starts_with("127.")
+    ip.parse::<IpAddr>()
+        .is_ok_and(|ip| !ip.is_unspecified() && !ip.is_loopback())
 }
 
 /// Infer a node kind from device characteristics.
@@ -230,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_creates_gateway_node_and_edges() {
+    fn missing_arp_and_local_route_details_keep_devices_without_inferred_edges() {
         let mut input = TopologyInput::default();
         input.gateway_ip = Some("192.168.1.1".to_string());
         input.devices = vec![make_device("192.168.1.10"), make_device("192.168.1.11")];
@@ -241,16 +217,8 @@ mod tests {
             .nodes
             .iter()
             .any(|n| n.id == "192.168.1.1" && n.kind == NodeKind::Gateway));
-        assert_eq!(graph.edges.len(), 2);
-        assert!(graph.edges.iter().all(|e| e.source == "192.168.1.1"));
-        assert!(graph
-            .edges
-            .iter()
-            .any(|e| e.target == "192.168.1.10" && e.kind == EdgeKind::GatewayLink));
-        assert!(graph
-            .edges
-            .iter()
-            .any(|e| e.target == "192.168.1.11" && e.kind == EdgeKind::GatewayLink));
+        assert_eq!(graph.nodes.len(), 3);
+        assert!(graph.edges.is_empty());
     }
 
     #[test]
@@ -270,7 +238,7 @@ mod tests {
         assert!(node_ids.contains(&"192.168.1.1"));
         assert!(node_ids.contains(&"192.168.1.2"));
         assert!(node_ids.contains(&"192.168.1.3"));
-        assert_eq!(graph.edges.len(), 2);
+        assert!(graph.edges.is_empty());
     }
 
     #[test]
@@ -287,10 +255,7 @@ mod tests {
             .nodes
             .iter()
             .any(|n| n.id == "10.0.0.5" && n.source == TopologySource::ArpTable));
-        assert!(graph
-            .edges
-            .iter()
-            .any(|e| e.source == "10.0.0.1" && e.target == "10.0.0.5"));
+        assert!(graph.edges.is_empty());
     }
 
     #[test]
@@ -310,10 +275,7 @@ mod tests {
             .edges
             .iter()
             .any(|e| e.source == "192.168.1.42" && e.target == "192.168.1.1"));
-        assert!(!graph
-            .edges
-            .iter()
-            .any(|e| e.source == "192.168.1.1" && e.target == "192.168.1.42"));
+        assert_eq!(graph.edges.len(), 1);
     }
 
     #[test]
@@ -325,6 +287,19 @@ mod tests {
         let graph = build_topology_graph(input);
 
         assert!(!graph.nodes.iter().any(|n| n.id == "0.0.0.0"));
+        assert!(graph.edges.is_empty());
+    }
+
+    #[test]
+    fn duplicate_local_and_gateway_addresses_do_not_create_a_self_link() {
+        let input = TopologyInput {
+            gateway_ip: Some("192.168.1.1".to_string()),
+            localhost_ip: Some("192.168.1.1".to_string()),
+            ..TopologyInput::default()
+        };
+        let graph = build_topology_graph(input);
+
+        assert_eq!(graph.nodes.len(), 1);
         assert!(graph.edges.is_empty());
     }
 }

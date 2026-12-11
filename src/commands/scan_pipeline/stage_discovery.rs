@@ -5,6 +5,7 @@ use crate::network::cidr;
 use crate::network::host_discovery::{check_host_alive_with_retry, reverse_dns_lookup};
 use crate::network::oui;
 use crate::types::{Device, DeviceStatus};
+use ipnetwork::Ipv4Network;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::Ordering;
@@ -17,6 +18,17 @@ const PROGRESS_INTERVAL: u32 = 10;
 enum DiscoveryTaskResult {
     Passive(Vec<Device>),
     Active(Option<Device>, IpAddr),
+}
+
+fn directed_broadcast(network: Ipv4Network) -> Option<Ipv4Addr> {
+    (network.prefix() < 31).then(|| network.broadcast())
+}
+
+fn retains_scoped_device(network: Ipv4Network, device: &Device) -> bool {
+    device
+        .ip
+        .parse::<Ipv4Addr>()
+        .is_ok_and(|ip| network.contains(ip))
 }
 
 async fn emit_discovery_result(
@@ -75,7 +87,7 @@ async fn emit_discovery_result(
 }
 
 /// Stage 2: Host Discovery
-/// Discovers live hosts using configured methods. Runs passive resolution (NetBIOS, mDNS, IPv6)
+/// Discovers live hosts using configured methods. Runs supplemental IPv4 resolution (NetBIOS, mDNS)
 /// in parallel, and processes targets from the input channel via active TCP pings (or direct
 /// pass-through when `skip_liveness_probe` is set).
 pub async fn stage_host_discovery(
@@ -114,32 +126,14 @@ pub async fn stage_host_discovery(
     });
     emit_stage_lifecycle(ctx.as_ref(), "discovery", "started");
 
-    // Reconstruct network for broadcast address if ARP/NetBIOS is enabled
-    let bcast_addr = if use_arp && !skip_liveness_probe {
-        if let Ok(network) = cidr::validate_cidr(&cidr_str) {
-            let ipv4 = network.ip();
-            Some(Ipv4Addr::new(
-                ipv4.octets()[0],
-                ipv4.octets()[1],
-                ipv4.octets()[2],
-                255,
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     // Spawn passive/supplementary discovery task only during full discovery sweeps
     if use_arp && !skip_liveness_probe {
-        #[cfg(unix)]
-        let ctx_clone = ctx.clone();
+        let network = cidr::validate_cidr(&cidr_str)?;
         join_set.spawn(async move {
             let mut passive_devices = Vec::new();
 
             // 1. NetBIOS discovery
-            if let Some(bcast) = bcast_addr {
+            if let Some(bcast) = directed_broadcast(network) {
                 if let Ok(nbns_devs) = crate::network::mdns_netbios::discover_netbios(bcast).await {
                     passive_devices.extend(nbns_devs);
                 }
@@ -150,15 +144,7 @@ pub async fn stage_host_discovery(
                 passive_devices.extend(mdns_devs);
             }
 
-            // 3. IPv6 discovery
-            #[cfg(unix)]
-            if let Ok(ipv6_devs) =
-                crate::network::ipv6_discovery::discover_ipv6_hosts(ctx_clone.event_tx.clone())
-                    .await
-            {
-                passive_devices.extend(ipv6_devs);
-            }
-
+            passive_devices.retain(|device| retains_scoped_device(network, device));
             Ok::<DiscoveryTaskResult, ScanError>(DiscoveryTaskResult::Passive(passive_devices))
         });
     }
@@ -280,4 +266,34 @@ pub async fn stage_host_discovery(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplemental_discovery_stays_within_the_selected_ipv4_subnet() {
+        let network = "192.0.2.0/25".parse().expect("test network");
+        assert_eq!(
+            directed_broadcast(network),
+            Some(Ipv4Addr::new(192, 0, 2, 127))
+        );
+        assert!(retains_scoped_device(
+            network,
+            &Device::new("192.0.2.25".into())
+        ));
+        assert!(!retains_scoped_device(
+            network,
+            &Device::new("192.0.2.225".into())
+        ));
+        assert!(!retains_scoped_device(
+            network,
+            &Device::new("2001:db8::1".into())
+        ));
+        assert_eq!(
+            directed_broadcast("192.0.2.0/31".parse().expect("test network")),
+            None
+        );
+    }
 }

@@ -6,6 +6,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Length};
 
+use crate::commands::export::ReportFormat;
 use crate::scan_plan::ScanMode;
 use crate::types::ScanType;
 use crate::ui::theme::{self, DANGER, TEXT, TEXT_MUTED, WARNING};
@@ -224,19 +225,19 @@ pub fn view(app: &NetSentinelApp) -> iced::Element<'_, Message> {
         button(text("Export CSV").size(12))
             .padding([4, 8])
             .style(theme::secondary_button)
-            .on_press(Message::ExportCsv),
+            .on_press(Message::ExportReport(ReportFormat::Csv)),
         button(text("Export JSON").size(12))
             .padding([4, 8])
             .style(theme::secondary_button)
-            .on_press(Message::ExportJson),
+            .on_press(Message::ExportReport(ReportFormat::Json)),
         button(text("Export HTML").size(12))
             .padding([4, 8])
             .style(theme::secondary_button)
-            .on_press(Message::ExportHtml),
+            .on_press(Message::ExportReport(ReportFormat::Html)),
         button(text("Export PDF").size(12))
             .padding([4, 8])
             .style(theme::secondary_button)
-            .on_press(Message::ExportPdf),
+            .on_press(Message::ExportReport(ReportFormat::Pdf)),
     ]
     .spacing(8)
     .align_y(Alignment::Center)

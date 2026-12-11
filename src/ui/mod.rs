@@ -19,6 +19,7 @@ use iced::{Element, Length, Subscription, Task};
 use tokio::sync::mpsc;
 
 use crate::baseline::{Baseline, BaselineDiff};
+use crate::commands::export::{export_desktop_report, ReportFormat};
 use crate::commands::platform::PlatformCapabilities;
 use crate::commands::{DeviceInfo, NetworkInfo};
 use crate::events::AppEvent;
@@ -352,10 +353,7 @@ pub enum Message {
     TopologyLoaded(Result<TopologyGraph, String>),
 
     // Export
-    ExportCsv,
-    ExportJson,
-    ExportHtml,
-    ExportPdf,
+    ExportReport(ReportFormat),
     ExportCompleted(Result<bool, String>),
 
     // Search / Filter / Sort / Theme
@@ -365,7 +363,6 @@ pub enum Message {
     FilterHasFindingsToggled(bool),
     SortTableBy(SortField),
     ClearFilters,
-    ToggleTheme,
 
     // UI
     StatusDismissed,
@@ -398,6 +395,7 @@ pub struct FindingCounts {
 pub struct NetSentinelApp {
     // Navigation
     current_page: Page,
+    header_logo: iced::widget::image::Handle,
 
     // Backend integration
     scan_state: Arc<SharedScanState>,
@@ -414,6 +412,7 @@ pub struct NetSentinelApp {
 
     // Scan state
     scan_cidr: String,
+    scan_cidr_manually_set: bool,
     scan_ports_str: String,
     scan_type: ScanType,
     scan_mode: crate::scan_plan::ScanMode,
@@ -447,7 +446,6 @@ pub struct NetSentinelApp {
     pub sort_field: SortField,
     pub sort_direction: SortDirection,
     pub filtered_devices: Vec<Device>,
-    pub theme_dark: bool,
 
     // Milestone 3 UI-only findings/results state
     pub risk_overview: RiskOverview,
@@ -515,6 +513,9 @@ impl NetSentinelApp {
 
         let app = Self {
             current_page: Page::Dashboard,
+            header_logo: iced::widget::image::Handle::from_bytes(
+                &include_bytes!("../../assets/netSentinel-logo.png")[..],
+            ),
             scan_state,
             event_rx: event_rx_arc,
             event_tx: None,
@@ -524,7 +525,8 @@ impl NetSentinelApp {
             network_info: None,
             privilege_status: None,
             platform_caps: None,
-            scan_cidr: "192.168.1.0/24".to_string(),
+            scan_cidr: crate::settings::ScanConfig::default().default_cidr,
+            scan_cidr_manually_set: false,
             scan_ports_str:
                 "21,22,23,25,53,80,110,111,135,139,143,443,445,993,995,1723,3306,3389,5900,8080"
                     .to_string(),
@@ -558,7 +560,6 @@ impl NetSentinelApp {
             sort_field: SortField::Ip,
             sort_direction: SortDirection::Asc,
             filtered_devices: Vec::new(),
-            theme_dark: true,
             risk_overview: RiskOverview::default(),
             finding_severity_filter: "all".to_string(),
             finding_host_filter: String::new(),
@@ -1085,30 +1086,76 @@ impl NetSentinelApp {
             "host discovery only".to_string()
         };
 
-        let mut warnings = estimate.map(|value| value.warnings).unwrap_or_default();
+        self.scan_confirm_warnings = estimate.map(|value| value.warnings).unwrap_or_default();
+    }
 
-        let elevated = self
-            .platform_caps
-            .as_ref()
-            .map(|caps| caps.is_elevated)
-            .unwrap_or(false);
-
-        if matches!(
-            self.scan_type,
-            ScanType::Syn | ScanType::Fin | ScanType::Xmas | ScanType::Null | ScanType::Udp
-        ) && !elevated
-        {
-            warnings.push(format!(
-                "{} scan requires elevated privileges. The engine will downgrade to TCP Connect if needed.",
-                self.scan_type
+    fn port_scan_unavailable(&self, scan_type: &ScanType) -> Option<String> {
+        if matches!(scan_type, ScanType::Connect | ScanType::Udp) {
+            return None;
+        }
+        if !ScanType::all_types().contains(scan_type) {
+            return Some(format!(
+                "{scan_type} is unavailable in this build. Select TCP Connect or UDP."
             ));
-        } else if matches!(self.scan_type, ScanType::Sctp) && !elevated {
-            warnings.push(
-                "SCTP scan requires elevated privileges and will fail without them.".to_string(),
-            );
         }
 
-        self.scan_confirm_warnings = warnings;
+        let Some(status) = &self.privilege_status else {
+            return Some(if self.loading {
+                "Checking scan privileges. Try again when the check finishes, or select TCP Connect."
+                    .to_string()
+            } else {
+                "Scan privileges could not be verified. Select TCP Connect or UDP.".to_string()
+            });
+        };
+        let supported = match scan_type {
+            ScanType::Syn => status.syn_scan_available,
+            ScanType::Fin | ScanType::Xmas | ScanType::Null => status.fin_xmas_null_available,
+            ScanType::Sctp => status.sctp_scan_available,
+            ScanType::Connect | ScanType::Udp => true,
+        };
+        (!supported).then(|| {
+            format!("{scan_type} is unavailable with the current permissions. Select TCP Connect or UDP.")
+        })
+    }
+
+    fn discovery_unavailable(&self) -> Option<&'static str> {
+        let methods = &self.settings_profile.scan_config.discovery_methods;
+        if methods.contains(&SettingsDiscoveryMethod::All)
+            || !methods.contains(&SettingsDiscoveryMethod::IcmpPing)
+        {
+            return None;
+        }
+        Some("ICMP is unavailable in this scan workflow. Select TCP Probe, ARP Table, or All in Settings.")
+    }
+
+    fn validate_scan_capabilities(&mut self, ports_enabled: bool, discovery_enabled: bool) -> bool {
+        let problem = if ports_enabled {
+            self.port_scan_unavailable(&self.scan_type)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if discovery_enabled {
+                self.discovery_unavailable().map(str::to_owned)
+            } else {
+                None
+            }
+        });
+        if let Some(problem) = problem {
+            self.status_message = Some(problem);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn effective_discovery_methods(&self) -> Vec<String> {
+        let mut methods = self
+            .settings_profile
+            .scan_config
+            .effective_discovery_methods();
+        methods.retain(|method| method != "icmp");
+        methods
     }
 
     /// Apply a guided scan profile to the current scan configuration.
@@ -1198,33 +1245,8 @@ impl NetSentinelApp {
             !matches!(scan_mode, ScanMode::DiscoveryOnly);
         self.settings_profile.scan_config.discovery_methods = vec![SettingsDiscoveryMethod::All];
 
-        if matches!(
-            scan_type,
-            ScanType::Syn | ScanType::Fin | ScanType::Xmas | ScanType::Null | ScanType::Udp
-        ) {
-            let elevated = self
-                .platform_caps
-                .as_ref()
-                .map(|caps| caps.is_elevated)
-                .unwrap_or(false);
-            if !elevated {
-                warnings.push(format!(
-                    "{} scan requires elevated privileges. The engine will downgrade to TCP Connect if privileges are unavailable.",
-                    scan_type
-                ));
-            }
-        } else if matches!(scan_type, ScanType::Sctp) {
-            let elevated = self
-                .platform_caps
-                .as_ref()
-                .map(|caps| caps.is_elevated)
-                .unwrap_or(false);
-            if !elevated {
-                warnings.push(
-                    "SCTP scan requires elevated privileges and will fail without them."
-                        .to_string(),
-                );
-            }
+        if let Some(warning) = self.port_scan_unavailable(&scan_type) {
+            warnings.push(warning);
         }
 
         if ports_expr == "top-10000" {
@@ -1298,19 +1320,10 @@ impl NetSentinelApp {
             Message::NetworkInfoLoaded(result) => {
                 match result {
                     Ok(info) => {
-                        let cidr = if !info.gateway.is_empty()
-                            && info.gateway != "Unknown"
-                            && info.gateway != "0.0.0.0"
-                        {
-                            calculate_cidr(&info.gateway)
-                        } else if !info.ip_address.is_empty() && info.ip_address != "Unknown" {
-                            calculate_cidr(&info.ip_address)
-                        } else {
-                            "192.168.1.0/24".to_string()
-                        };
-                        // Override default CIDR with detected one, unless user settings already customized it
-                        if self.scan_cidr == "192.168.1.0/24" {
-                            self.scan_cidr = cidr;
+                        if !self.scan_cidr_manually_set {
+                            if let Some(cidr) = network_cidr(&info) {
+                                self.scan_cidr = cidr;
+                            }
                         }
                         self.network_info = Some(info);
                     }
@@ -1349,6 +1362,14 @@ impl NetSentinelApp {
                 }
 
                 let scan_ports_enabled = self.effective_scan_ports_enabled();
+                let discovery_enabled = matches!(
+                    self.scan_mode,
+                    crate::scan_plan::ScanMode::DiscoveryOnly
+                        | crate::scan_plan::ScanMode::FullAudit
+                );
+                if !self.validate_scan_capabilities(scan_ports_enabled, discovery_enabled) {
+                    return Task::none();
+                }
                 self.rescan_target_cidr = None;
 
                 // Resolve ports from the scan page input, settings, or default port list.
@@ -1394,16 +1415,17 @@ impl NetSentinelApp {
                 }
 
                 let cidr = self.scan_cidr.clone();
-                let scan_type = self.scan_type.clone();
+                let scan_type = if scan_ports_enabled {
+                    self.scan_type.clone()
+                } else {
+                    ScanType::Connect
+                };
                 let state = self.scan_state.clone();
                 let timeout = self.settings_profile.scan_config.timeout_ms;
                 let max_hosts = self.settings_profile.scan_config.max_concurrent_hosts as u32;
                 let max_ports = self.settings_profile.scan_config.max_concurrent_ports as u32;
                 let retry = self.settings_profile.scan_config.retry_count as u8;
-                let discovery_methods = self
-                    .settings_profile
-                    .scan_config
-                    .effective_discovery_methods();
+                let discovery_methods = self.effective_discovery_methods();
                 let timing_template = self.settings_profile.scan_config.timing_template;
                 let web_audit_profile = self.settings_profile.scan_config.web_audit_profile;
                 let run_active_checks = self.settings_profile.scan_config.run_active_checks;
@@ -1448,6 +1470,17 @@ impl NetSentinelApp {
                     return Task::none();
                 }
 
+                let discovery_enabled = matches!(
+                    self.scan_mode,
+                    crate::scan_plan::ScanMode::DiscoveryOnly
+                        | crate::scan_plan::ScanMode::FullAudit
+                );
+                if !self.validate_scan_capabilities(
+                    self.effective_scan_ports_enabled(),
+                    discovery_enabled,
+                ) {
+                    return Task::none();
+                }
                 let is_first_use = self.history_entries.is_empty();
                 self.prepare_scan_confirmation();
                 let ports_per_host = if self.effective_scan_ports_enabled() {
@@ -1489,11 +1522,16 @@ impl NetSentinelApp {
             }
 
             Message::QuickStartScanCurrentNetwork => {
-                if let Some(ref info) = self.network_info {
-                    if !info.ip_address.is_empty() && info.ip_address != "Unknown" {
-                        self.scan_cidr = calculate_cidr(&info.ip_address);
-                    }
-                }
+                let Some(cidr) = self.network_info.as_ref().and_then(network_cidr) else {
+                    self.status_message = Some(
+                        "Could not identify the current network. Enter its CIDR on the Scan page."
+                            .to_string(),
+                    );
+                    self.current_page = Page::Scan;
+                    return Task::none();
+                };
+                self.scan_cidr = cidr;
+                self.scan_cidr_manually_set = true;
                 Task::done(Message::StartScanRequested)
             }
 
@@ -1540,6 +1578,7 @@ impl NetSentinelApp {
 
             Message::ScanCidrChanged(cidr) => {
                 self.scan_cidr = cidr;
+                self.scan_cidr_manually_set = true;
                 Task::none()
             }
 
@@ -1761,6 +1800,10 @@ impl NetSentinelApp {
                     return Task::none();
                 }
 
+                if !self.validate_scan_capabilities(true, false) {
+                    return Task::none();
+                }
+
                 let parsed_ip = match crate::network::sanitize::validate_ip(&ip) {
                     Ok(addr) => addr,
                     Err(e) => {
@@ -1817,10 +1860,7 @@ impl NetSentinelApp {
                 let max_hosts = 1_u32;
                 let max_ports = self.settings_profile.scan_config.max_concurrent_ports as u32;
                 let retry = self.settings_profile.scan_config.retry_count as u8;
-                let discovery_methods = self
-                    .settings_profile
-                    .scan_config
-                    .effective_discovery_methods();
+                let discovery_methods = self.effective_discovery_methods();
                 let timing_template = self.settings_profile.scan_config.timing_template;
                 let web_audit_profile = self.settings_profile.scan_config.web_audit_profile;
                 let run_active_checks = self.settings_profile.scan_config.run_active_checks;
@@ -2122,11 +2162,6 @@ impl NetSentinelApp {
                 self.update_filtered_devices();
                 Task::none()
             }
-            Message::ToggleTheme => {
-                self.theme_dark = !self.theme_dark;
-                Task::none()
-            }
-
             // ── Settings ────────────────────────────────────────────────
             Message::SettingsProfilesLoaded(result) => {
                 match result {
@@ -2146,11 +2181,14 @@ impl NetSentinelApp {
                             crate::scan_plan::ScanMode::FullAudit
                         };
                         self.settings_profile.scan_config.scan_mode = self.scan_mode;
-                        // Sync profile default CIDR if it has been customized
-                        if profile.scan_config.default_cidr != "192.168.1.0/24"
-                            && !profile.scan_config.default_cidr.is_empty()
+                        let cidr = &profile.scan_config.default_cidr;
+                        if !self.scan_cidr_manually_set
+                            && !cidr.is_empty()
+                            && (profile.id != "default"
+                                || *cidr != crate::settings::ScanConfig::default().default_cidr)
                         {
-                            self.scan_cidr = profile.scan_config.default_cidr.clone();
+                            self.scan_cidr = cidr.clone();
+                            self.scan_cidr_manually_set = true;
                         }
                     }
                     Err(e) => self.status_message = Some(format!("Failed to load settings: {}", e)),
@@ -2185,6 +2223,10 @@ impl NetSentinelApp {
                     } else {
                         crate::scan_plan::ScanMode::FullAudit
                     };
+                    if !profile.scan_config.default_cidr.is_empty() {
+                        self.scan_cidr = profile.scan_config.default_cidr.clone();
+                        self.scan_cidr_manually_set = true;
+                    }
                     self.settings_profile = profile;
                     self.settings_profile.scan_config.scan_mode = self.scan_mode;
                 }
@@ -2275,10 +2317,9 @@ impl NetSentinelApp {
 
             Message::SettingsDiscoveryMethodToggled(method, enabled) => {
                 let methods = &mut self.settings_profile.scan_config.discovery_methods;
-                let all = vec![
+                let supported = [
                     SettingsDiscoveryMethod::ArpTable,
                     SettingsDiscoveryMethod::TcpProbe,
-                    SettingsDiscoveryMethod::IcmpPing,
                 ];
 
                 if method == "all" {
@@ -2288,23 +2329,31 @@ impl NetSentinelApp {
                         methods.retain(|m| !matches!(m, SettingsDiscoveryMethod::All));
                     }
                 } else {
-                    methods.retain(|m| !matches!(m, SettingsDiscoveryMethod::All));
                     let target = match method.as_str() {
                         "arp" => SettingsDiscoveryMethod::ArpTable,
                         "tcp_probe" => SettingsDiscoveryMethod::TcpProbe,
-                        "icmp" => SettingsDiscoveryMethod::IcmpPing,
-                        _ => SettingsDiscoveryMethod::TcpProbe,
+                        "icmp" if !enabled => SettingsDiscoveryMethod::IcmpPing,
+                        _ => return Task::none(),
                     };
+                    if methods.contains(&SettingsDiscoveryMethod::All) {
+                        methods.retain(|method| *method != SettingsDiscoveryMethod::All);
+                        for method in &supported {
+                            if !methods.contains(method) {
+                                methods.push(method.clone());
+                            }
+                        }
+                    }
                     if enabled {
-                        if !methods.iter().any(|m| *m == target) {
+                        if !methods.contains(&target) {
                             methods.push(target);
                         }
                     } else {
                         methods.retain(|m| *m != target);
                     }
-                    if methods.is_empty() {
-                        *methods = all;
-                    } else if methods.len() == all.len() {
+                    if methods.is_empty()
+                        || (methods.len() == supported.len()
+                            && supported.iter().all(|method| methods.contains(method)))
+                    {
                         *methods = vec![SettingsDiscoveryMethod::All];
                     }
                 }
@@ -2601,77 +2650,13 @@ impl NetSentinelApp {
             }
 
             // ── Export ──────────────────────────────────────────────────
-            Message::ExportCsv => {
+            Message::ExportReport(format) => {
                 let devices = self.discovered_devices.clone();
                 Task::perform(
                     async move {
-                        crate::commands::export_audit_report("csv".to_string(), devices)
+                        export_desktop_report(format, devices)
                             .await
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::ExportCompleted,
-                )
-            }
-
-            Message::ExportJson => {
-                let devices = self.discovered_devices.clone();
-                Task::perform(
-                    async move {
-                        crate::commands::export_audit_report("json".to_string(), devices)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
-                    Message::ExportCompleted,
-                )
-            }
-
-            Message::ExportHtml => {
-                let devices = self.discovered_devices.clone();
-                Task::perform(
-                    async move {
-                        if let Some(path) = rfd::AsyncFileDialog::new()
-                            .add_filter("HTML Document", &["html"])
-                            .set_file_name("netsentinel_report.html")
-                            .save_file()
-                            .await
-                        {
-                            let path = path.path().to_path_buf();
-                            tokio::task::spawn_blocking(move || {
-                                crate::reporting::export::generate_html_report(&devices, &path)
-                                    .map_err(|e| e.to_string())
-                            })
-                            .await
-                            .map_err(|e| format!("HTML export task failed: {}", e))??;
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
-                    },
-                    Message::ExportCompleted,
-                )
-            }
-
-            Message::ExportPdf => {
-                let devices = self.discovered_devices.clone();
-                Task::perform(
-                    async move {
-                        if let Some(path) = rfd::AsyncFileDialog::new()
-                            .add_filter("PDF Document", &["pdf"])
-                            .set_file_name("netsentinel_report.pdf")
-                            .save_file()
-                            .await
-                        {
-                            let path = path.path().to_path_buf();
-                            tokio::task::spawn_blocking(move || {
-                                crate::reporting::export::generate_pdf_report(&devices, &path)
-                                    .map_err(|e| e.to_string())
-                            })
-                            .await
-                            .map_err(|e| format!("PDF export task failed: {}", e))??;
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
+                            .map_err(|error| error.to_string())
                     },
                     Message::ExportCompleted,
                 )
@@ -2763,33 +2748,17 @@ impl NetSentinelApp {
 
     /// Render the global persistent top header
     fn view_header(&self) -> Element<'_, Message> {
-        let logo = iced::widget::image("assets/netSentinel-logo.png")
+        let logo = iced::widget::image(self.header_logo.clone())
             .width(Length::Fixed(32.0))
             .height(Length::Fixed(32.0));
 
         let title = text("NetSentinel").color(theme::PRIMARY).size(20);
 
-        let header_left = row![logo, title]
+        let header_row = row![logo, title]
             .spacing(10)
-            .align_y(iced::Alignment::Center);
-
-        let theme_btn = iced::widget::button(
-            text(if self.theme_dark { "🌙" } else { "☀️" })
-                .size(14)
-                .color(theme::TEXT),
-        )
-        .padding([6, 12])
-        .style(theme::secondary_button)
-        .on_press(Message::ToggleTheme);
-
-        let header_row = row![
-            header_left,
-            iced::widget::horizontal_space().width(Length::Fill),
-            theme_btn,
-        ]
-        .padding([12, 20])
-        .align_y(iced::Alignment::Center)
-        .width(Length::Fill);
+            .padding([12, 20])
+            .align_y(iced::Alignment::Center)
+            .width(Length::Fill);
 
         container(header_row)
             .width(Length::Fill)
@@ -3314,14 +3283,14 @@ fn load_topology_graph(state: Arc<SharedScanState>) -> Task<Message> {
     )
 }
 
-/// Calculate a /24 CIDR from an IP address
-pub(crate) fn calculate_cidr(ip: &str) -> String {
-    let parts: Vec<&str> = ip.split('.').collect();
-    if parts.len() == 4 {
-        format!("{}.{}.{}.0/24", parts[0], parts[1], parts[2])
-    } else {
-        "192.168.1.0/24".to_string()
+pub(crate) fn network_cidr(info: &NetworkInfo) -> Option<String> {
+    let ip = info.ip_address.parse::<std::net::Ipv4Addr>().ok()?;
+    let prefix = info.ipv4_prefix?;
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+        return None;
     }
+    let network = ipnetwork::Ipv4Network::new(ip, prefix).ok()?;
+    Some(format!("{}/{}", network.network(), network.prefix()))
 }
 
 // ── Application Entry Point ─────────────────────────────────────────────
@@ -3336,6 +3305,83 @@ pub fn run() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn network_info(ip: &str, gateway: &str) -> NetworkInfo {
+        NetworkInfo {
+            ip_address: ip.into(),
+            ipv4_prefix: Some(25),
+            mac_address: String::new(),
+            gateway: gateway.into(),
+            network_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn initial_network_uses_local_address_and_preserves_explicit_cidr() {
+        let (mut app, _) = NetSentinelApp::new();
+        let detected = network_info("10.0.5.130", "10.0.5.129");
+        let gateway_only = network_info("Unknown", "10.0.3.1");
+        assert_eq!(network_cidr(&gateway_only), None);
+
+        drop(app.update(Message::NetworkInfoLoaded(Ok(detected.clone()))));
+        assert_eq!(app.scan_cidr, "10.0.5.128/25");
+
+        let explicit_default = crate::settings::ScanConfig::default().default_cidr;
+        drop(app.update(Message::ScanCidrChanged(explicit_default.clone())));
+        let mut saved = SettingsProfile::new("Lab".into());
+        saved.scan_config.default_cidr = "192.0.2.0/24".into();
+        drop(app.update(Message::SettingsLoaded(Ok(saved))));
+        drop(app.update(Message::NetworkInfoLoaded(Ok(detected))));
+        assert_eq!(app.scan_cidr, explicit_default);
+    }
+
+    #[test]
+    fn named_profile_with_default_cidr_overrides_auto_detection() {
+        let (mut app, _) = NetSentinelApp::new();
+        let profile = SettingsProfile::new("Lab".into());
+        let expected = profile.scan_config.default_cidr.clone();
+        drop(app.update(Message::SettingsLoaded(Ok(profile))));
+        drop(app.update(Message::NetworkInfoLoaded(Ok(network_info(
+            "10.0.5.7", "10.0.3.1",
+        )))));
+        assert_eq!(app.scan_cidr, expected);
+    }
+
+    #[test]
+    fn unavailable_scan_modes_leave_the_current_results_intact() {
+        let (mut app, _) = NetSentinelApp::new();
+        app.scan_type = ScanType::Syn;
+        app.discovered_devices.push(Device::new("192.0.2.1".into()));
+        for message in [
+            Message::StartScanRequested,
+            Message::StartScan,
+            Message::RescanSelectedHost("192.0.2.1".into()),
+        ] {
+            drop(app.update(message));
+            assert!(!app.is_scanning);
+            assert!(!app.show_scan_confirm);
+            assert_eq!(app.discovered_devices.len(), 1);
+            assert!(app
+                .status_message
+                .as_deref()
+                .is_some_and(|text| text.contains("TCP Connect")));
+        }
+        assert!(app.port_scan_unavailable(&ScanType::Udp).is_none());
+        app.settings_profile.scan_config.discovery_methods =
+            vec![SettingsDiscoveryMethod::IcmpPing];
+        assert!(app.discovery_unavailable().is_some());
+        drop(app.update(Message::SettingsDiscoveryMethodToggled(
+            "icmp".into(),
+            false,
+        )));
+        assert!(app.discovery_unavailable().is_none());
+        assert!(app
+            .effective_discovery_methods()
+            .contains(&"tcp_probe".to_owned()));
+        assert!(!app
+            .effective_discovery_methods()
+            .contains(&"icmp".to_owned()));
+    }
 
     fn history_entry(id: &str) -> ScanHistoryEntry {
         ScanHistoryEntry {

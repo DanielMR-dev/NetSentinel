@@ -12,7 +12,7 @@ use tokio::fs;
 use crate::error::ScanError;
 use crate::types::{Device, DeviceStatus};
 
-use super::{ArpProvider, GatewayProvider};
+use super::{ArpProvider, DefaultRoute, GatewayProvider, RouteInterface};
 
 // ---------------------------------------------------------------------------
 // ARP Provider
@@ -82,22 +82,41 @@ pub struct LinuxGatewayProvider;
 #[async_trait]
 impl GatewayProvider for LinuxGatewayProvider {
     async fn get_default_gateway(&self) -> Option<String> {
-        let content = fs::read_to_string("/proc/net/route").await.ok()?;
-
-        for line in content.lines().skip(1) {
-            let fields: Vec<&str> = line.split('\t').collect();
-            if fields.len() >= 3 {
-                let destination = fields[1];
-                let gateway = fields[2];
-
-                // Default route has destination 00000000 and a non-zero gateway
-                if destination == "00000000" && gateway != "00000000" {
-                    return hex_to_ip(gateway);
-                }
-            }
-        }
-        None
+        Some(self.get_default_route().await?.gateway?.to_string())
     }
+
+    async fn get_default_route(&self) -> Option<DefaultRoute> {
+        let content = fs::read_to_string("/proc/net/route").await.ok()?;
+        parse_default_route(&content)
+    }
+}
+
+fn parse_default_route(content: &str) -> Option<DefaultRoute> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let interface = fields.next()?;
+            let destination = fields.next()?;
+            let gateway = hex_to_ip(fields.next()?)?;
+            let flags = u16::from_str_radix(fields.next()?, 16).ok()?;
+            let metric: u32 = fields.nth(2)?.parse().ok()?;
+            let mask = fields.next()?;
+            // RTF_UP (0x1) identifies usable routes. RTF_REJECT (0x200)
+            // identifies routes that deliberately discard traffic.
+            if destination != "00000000" || mask != "00000000" || flags & 0x201 != 0x1 {
+                return None;
+            }
+            Some((
+                metric,
+                DefaultRoute {
+                    gateway: (!gateway.is_unspecified()).then_some(gateway),
+                    interface: Some(RouteInterface::Name(interface.to_owned())),
+                },
+            ))
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, route)| route)
 }
 
 // ---------------------------------------------------------------------------
@@ -149,15 +168,12 @@ fn parse_arp_line(line: &str) -> Option<Device> {
 ///
 /// `/proc/net/route` stores IPs as 8-character hex strings in **little-endian**
 /// byte order: `0101A8C0` → `192.168.1.1`.
-fn hex_to_ip(hex: &str) -> Option<String> {
+fn hex_to_ip(hex: &str) -> Option<Ipv4Addr> {
     if hex.len() != 8 {
         return None;
     }
-    let b0 = u8::from_str_radix(&hex[6..8], 16).ok()?;
-    let b1 = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    let b2 = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b3 = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    Some(format!("{}.{}.{}.{}", b0, b1, b2, b3))
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(Ipv4Addr::from(value.to_le_bytes()))
 }
 
 // ---------------------------------------------------------------------------
@@ -223,14 +239,43 @@ mod tests {
     // -- hex_to_ip tests --
 
     #[test]
+    fn selects_lowest_metric_active_default_route() {
+        let routes = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n\
+            wlan0 00000000 0101A8C0 0003 0 0 600 00000000 0 0 0\n\
+            eth0 00000000 0100000A 0003 0 0 100 00000000 0 0 0\n\
+            eth1 00000000 0102000A 0201 0 0 10 00000000 0 0 0\n\
+            eth2 00000000 0103000A 0002 0 0 5 00000000 0 0 0";
+        assert_eq!(
+            parse_default_route(routes),
+            Some(DefaultRoute {
+                gateway: Some(Ipv4Addr::new(10, 0, 0, 1)),
+                interface: Some(RouteInterface::Name("eth0".to_owned())),
+            })
+        );
+    }
+
+    #[test]
+    fn reports_an_on_link_route_without_a_gateway() {
+        let routes = "eth0 00000000 00000000 0001 0 0 100 00000000 0 0 0";
+        assert_eq!(
+            parse_default_route(routes),
+            Some(DefaultRoute {
+                gateway: None,
+                interface: Some(RouteInterface::Name("eth0".to_owned())),
+            })
+        );
+        assert_eq!(parse_default_route(""), None);
+    }
+
+    #[test]
     fn test_hex_to_ip_default_gateway() {
         // 0101A8C0 in little-endian = 192.168.1.1
-        assert_eq!(hex_to_ip("0101A8C0"), Some("192.168.1.1".to_string()));
+        assert_eq!(hex_to_ip("0101A8C0"), Some(Ipv4Addr::new(192, 168, 1, 1)));
     }
 
     #[test]
     fn test_hex_to_ip_zero() {
-        assert_eq!(hex_to_ip("00000000"), Some("0.0.0.0".to_string()));
+        assert_eq!(hex_to_ip("00000000"), Some(Ipv4Addr::UNSPECIFIED));
     }
 
     #[test]
@@ -247,6 +292,6 @@ mod tests {
     #[test]
     fn test_hex_to_ip_typical_gateway() {
         // FE01A8C0 = 192.168.1.254
-        assert_eq!(hex_to_ip("FE01A8C0"), Some("192.168.1.254".to_string()));
+        assert_eq!(hex_to_ip("FE01A8C0"), Some(Ipv4Addr::new(192, 168, 1, 254)));
     }
 }

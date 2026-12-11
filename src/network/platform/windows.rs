@@ -4,13 +4,15 @@
 //! - Gateway: Executes `route print 0.0.0.0` via `tokio::process::Command` and
 //!   parses the active routes for the default gateway.
 
+use std::net::Ipv4Addr;
+
 use async_trait::async_trait;
 use tokio::process::Command;
 
 use crate::error::ScanError;
 use crate::types::{Device, DeviceStatus};
 
-use super::{ArpProvider, GatewayProvider};
+use super::{ArpProvider, DefaultRoute, GatewayProvider, RouteInterface};
 
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -61,6 +63,10 @@ pub struct WindowsGatewayProvider;
 #[async_trait]
 impl GatewayProvider for WindowsGatewayProvider {
     async fn get_default_gateway(&self) -> Option<String> {
+        Some(self.get_default_route().await?.gateway?.to_string())
+    }
+
+    async fn get_default_route(&self) -> Option<DefaultRoute> {
         let output = Command::new("route")
             .creation_flags(CREATE_NO_WINDOW)
             .args(["print", "0.0.0.0"])
@@ -108,20 +114,10 @@ async fn run_arp_command() -> Result<String, ScanError> {
 ///   192.168.1.255         ff-ff-ff-ff-ff-ff     static
 /// ```
 ///
-/// Returns `None` for header lines, interface lines, empty lines,
-/// static/broadcast entries, and entries with zero MACs.
+/// Returns `None` for headers, blank lines, broadcast and multicast entries,
+/// and entries with zero MACs.
 fn parse_windows_arp_line(line: &str) -> Option<Device> {
     let (ip, mac) = parse_windows_arp_entry(line)?;
-
-    // Skip broadcast/static entries with all-ff MAC
-    if mac == "ff:ff:ff:ff:ff:ff" {
-        return None;
-    }
-
-    // Skip zero MAC
-    if mac == "00:00:00:00:00:00" {
-        return None;
-    }
 
     let mut device = Device::new(ip);
     device.mac = mac;
@@ -134,25 +130,19 @@ fn parse_windows_arp_line(line: &str) -> Option<Device> {
 ///
 /// Returns `None` if the line is not a valid ARP entry.
 fn parse_windows_arp_entry(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim();
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-
-    // Need at least 3 parts: IP, MAC, type
-    if parts.len() < 3 {
+    let mut fields = line.split_whitespace();
+    let ip: Ipv4Addr = fields.next()?.parse().ok()?;
+    let mac = normalize_windows_mac(fields.next()?)?;
+    // The remaining type column is localized.
+    fields.next()?;
+    if ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || mac.eq_ignore_ascii_case("ff:ff:ff:ff:ff:ff")
+        || mac == "00:00:00:00:00:00"
+    {
         return None;
     }
-
-    let ip = parts[0];
-
-    // Validate that the first part looks like an IPv4 address
-    if ip.parse::<std::net::Ipv4Addr>().is_err() {
-        return None;
-    }
-
-    let raw_mac = parts[1];
-
-    // Windows uses dashes: aa-bb-cc-dd-ee-ff → normalize to colons
-    let mac = normalize_windows_mac(raw_mac)?;
 
     Some((ip.to_string(), mac))
 }
@@ -181,35 +171,41 @@ fn normalize_windows_mac(mac: &str) -> Option<String> {
     Some(parts.join(":"))
 }
 
-/// Parse the output of `route print 0.0.0.0` to find the default gateway.
+/// Select the default route with the lowest metric from the active table.
 ///
 /// Expected format (within Active Routes section):
 /// ```text
 /// Network Destination        Netmask          Gateway       Interface  Metric
 ///           0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.100     25
 /// ```
-fn parse_windows_route_output(output: &str) -> Option<String> {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-
-        // Look for a route line with at least 4 columns:
-        // destination, netmask, gateway, interface
-        if parts.len() >= 4 {
-            let destination = parts[0];
-            let netmask = parts[1];
-            let gateway = parts[2];
-
-            // Default route: destination 0.0.0.0 with netmask 0.0.0.0
-            if destination == "0.0.0.0" && netmask == "0.0.0.0" {
-                // Validate gateway is a valid IP and not 0.0.0.0
-                if gateway != "0.0.0.0" && gateway.parse::<std::net::Ipv4Addr>().is_ok() {
-                    return Some(gateway.to_string());
-                }
+fn parse_windows_route_output(output: &str) -> Option<DefaultRoute> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != "0.0.0.0" || fields.next()? != "0.0.0.0" {
+                return None;
             }
-        }
-    }
-    None
+            // The interface and metric are always the last two fields. The
+            // on-link gateway label can contain spaces in localized output.
+            let metric: u32 = fields.next_back()?.parse().ok()?;
+            let interface: Ipv4Addr = fields.next_back()?.parse().ok()?;
+            let gateway_field = fields.next()?;
+            let gateway = match gateway_field.parse::<Ipv4Addr>() {
+                Ok(ip) if fields.next().is_none() => (!ip.is_unspecified()).then_some(ip),
+                Err(_) if gateway_field.chars().next()?.is_alphabetic() => None,
+                _ => return None,
+            };
+            Some((
+                metric,
+                DefaultRoute {
+                    gateway,
+                    interface: Some(RouteInterface::Address(interface)),
+                },
+            ))
+        })
+        .min_by_key(|(metric, _)| *metric)
+        .map(|(_, route)| route)
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +268,24 @@ mod tests {
         assert_eq!(devices[1].mac, "aa:bb:cc:dd:ee:02");
     }
 
+    #[test]
+    fn parses_spanish_arp_entries_without_accepting_broadcast_or_multicast() {
+        let output = "Interfaz: 192.168.1.100 --- 0x3\n\
+            Dirección de Internet Dirección física Tipo\n\
+            192.168.1.1 aa-bb-cc-dd-ee-ff dinámico\n\
+            192.168.1.255 FF-FF-FF-FF-FF-FF estático\n\
+            224.0.0.251 01-00-5e-00-00-fb estático";
+        let entries: Vec<_> = output.lines().filter_map(parse_windows_arp_line).collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].ip, "192.168.1.1");
+        assert!(output
+            .lines()
+            .take(2)
+            .filter_map(parse_windows_arp_line)
+            .next()
+            .is_none());
+    }
+
     // -- normalize_windows_mac tests --
 
     #[test]
@@ -327,7 +341,10 @@ Network Destination        Netmask          Gateway       Interface  Metric
 "#;
         assert_eq!(
             parse_windows_route_output(output),
-            Some("192.168.1.1".to_string())
+            Some(DefaultRoute {
+                gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
+                interface: Some(RouteInterface::Address(Ipv4Addr::new(192, 168, 1, 100))),
+            })
         );
     }
 
@@ -351,13 +368,31 @@ Network Destination        Netmask          Gateway       Interface  Metric
         let output = r#"
 Active Routes:
 Network Destination        Netmask          Gateway       Interface  Metric
-          0.0.0.0          0.0.0.0     10.0.0.1       10.0.0.50       10
           0.0.0.0          0.0.0.0     192.168.1.1    192.168.1.100   25
+          0.0.0.0          0.0.0.0     10.0.0.1       10.0.0.50       10
 "#;
-        // Should return the first default route found
         assert_eq!(
             parse_windows_route_output(output),
-            Some("10.0.0.1".to_string())
+            Some(DefaultRoute {
+                gateway: Some(Ipv4Addr::new(10, 0, 0, 1)),
+                interface: Some(RouteInterface::Address(Ipv4Addr::new(10, 0, 0, 50))),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_spanish_on_link_route_and_ignores_persistent_route() {
+        let output = "Rutas activas:\n\
+            Destino de red Máscara de red Puerta de enlace Interfaz Métrica\n\
+            0.0.0.0 0.0.0.0 En vínculo 10.0.0.50 10\n\
+            Rutas persistentes:\n\
+            0.0.0.0 0.0.0.0 192.168.1.1 1";
+        assert_eq!(
+            parse_windows_route_output(output),
+            Some(DefaultRoute {
+                gateway: None,
+                interface: Some(RouteInterface::Address(Ipv4Addr::new(10, 0, 0, 50))),
+            })
         );
     }
 }

@@ -16,7 +16,7 @@ fn quick_start_card(app: &NetSentinelApp) -> iced::Element<'_, Message> {
             info_col = info_col.push(widgets::info_row("Interface:", net.network_name.clone()));
         }
         if !net.ip_address.is_empty() && net.ip_address != "Unknown" {
-            let network = crate::ui::calculate_cidr(&net.ip_address);
+            let network = crate::ui::network_cidr(net).unwrap_or_else(|| "Unknown".to_owned());
             info_col = info_col.push(widgets::info_row("Local IP:", net.ip_address.clone()));
             info_col = info_col.push(widgets::info_row("Local Network:", network));
         }

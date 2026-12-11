@@ -151,10 +151,7 @@ pub fn view(app: &NetSentinelApp) -> iced::Element<'_, Message> {
         || discovery_methods
             .iter()
             .any(|m| matches!(m, SettingsDiscoveryMethod::TcpProbe));
-    let has_icmp = is_all
-        || discovery_methods
-            .iter()
-            .any(|m| matches!(m, SettingsDiscoveryMethod::IcmpPing));
+    let has_icmp = discovery_methods.contains(&SettingsDiscoveryMethod::IcmpPing);
 
     let discovery_label = text("Discovery Methods").color(TEXT_MUTED).size(11);
     let discovery_all = checkbox("All", is_all)
@@ -166,8 +163,10 @@ pub fn view(app: &NetSentinelApp) -> iced::Element<'_, Message> {
     let discovery_tcp = checkbox("TCP Probe", has_tcp)
         .on_toggle(|v| Message::SettingsDiscoveryMethodToggled("tcp_probe".to_string(), v))
         .size(14);
-    let discovery_icmp = checkbox("ICMP Ping", has_icmp)
-        .on_toggle(|v| Message::SettingsDiscoveryMethodToggled("icmp".to_string(), v))
+    let discovery_icmp = checkbox("ICMP Ping (unavailable)", has_icmp)
+        .on_toggle_maybe(
+            has_icmp.then_some(|v| Message::SettingsDiscoveryMethodToggled("icmp".to_string(), v)),
+        )
         .size(14);
 
     let scan_config_card = widgets::card(
